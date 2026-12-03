@@ -54,7 +54,7 @@ class ProjectManager:
 
             new_project = True
 
-        if selected_project_id is None:
+        if selected_project_id is None: # User pressed Ctrl+C or Esc
             self.selected_project_path = None
             return None, new_project
 

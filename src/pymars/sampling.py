@@ -2,6 +2,8 @@
 import os
 import multiprocessing
 import logging
+import hashlib
+import json
 from typing import NamedTuple, Dict
 
 import numpy as np
@@ -19,6 +21,29 @@ data_files = {
     'data_psr': 'psr_data.dat', 'output_psr': 'psr_output.txt',
     'data_plflame': 'plflame_data.dat', 'output_plflame': 'plflame_output.txt'
     }
+
+
+def _ignition_cache_path(model, conditions, phase_name, path, purpose):
+    """Return a cache directory unique to the mechanism and ignition inputs."""
+    digest = hashlib.sha256()
+    model_path = os.path.abspath(model)
+    try:
+        with open(model_path, 'rb') as model_file:
+            for block in iter(lambda: model_file.read(1024 * 1024), b''):
+                digest.update(block)
+    except OSError:
+        # Preserve a deterministic cache key for Cantera model identifiers that
+        # are not filesystem paths.
+        digest.update(os.fspath(model).encode('utf-8'))
+    payload = {
+        'phase': phase_name,
+        'purpose': purpose,
+        'conditions': [case._asdict() for case in conditions],
+    }
+    digest.update(json.dumps(payload, sort_keys=True, default=str).encode('utf-8'))
+    cache_path = os.path.join(path or '.', 'simulation_cache', digest.hexdigest())
+    os.makedirs(cache_path, exist_ok=True)
+    return cache_path
 
 class InputIgnition(NamedTuple):
 
@@ -97,8 +122,9 @@ def simulation_worker(sim_tuple):
     """
     sim, stop_at_ignition = sim_tuple
 
-    sim.setup_case()
-    sim.run_case(stop_at_ignition)
+    if not os.path.isfile(os.path.join(sim.path, str(sim.idx) + '.h5')):
+        sim.setup_case()
+        sim.run_case(stop_at_ignition)
 
     sim = Simulation(sim.idx, sim.properties, sim.model, phase_name=sim.phase_name, path=sim.path)
     return sim
@@ -175,8 +201,11 @@ def ignition_worker(sim_tuple):
     """
 
     sim, idx = sim_tuple
-    sim.setup_case()
-    ignition_delay = sim.calculate_ignition()
+    cache_file = os.path.join(sim.path, str(sim.idx) + '.h5')
+    if not os.path.isfile(cache_file):
+        sim.setup_case()
+        sim.run_case()
+    ignition_delay = sim.process_results(skip_data=True)
     return {idx: ignition_delay}
 
 
@@ -262,12 +291,32 @@ def calculate_error(metrics_original, metrics_test):
     
     """
 
-    error = 100 * np.max(np.abs(metrics_original - metrics_test) / metrics_original)
-    # if any zero ignition delays, set error to 100
-    if any(metrics_test == 0.0):
-        error = 100.0
+    metrics_original = np.asarray(metrics_original, dtype=float)
+    metrics_test = np.asarray(metrics_test, dtype=float)
+    if metrics_original.shape != metrics_test.shape:
+        raise ValueError(
+            'Original and test ignition-delay arrays must have matching shapes.'
+        )
 
-    return error
+    valid = (
+        np.isfinite(metrics_original)
+        & np.isfinite(metrics_test)
+        & (metrics_original > 0.0)
+        & (metrics_test > 0.0)
+    )
+    excluded = int(valid.size - np.count_nonzero(valid))
+    if excluded:
+        logging.warning(
+            'Excluding %d no-ignition or invalid case(s) from IDT error calculation.',
+            excluded,
+        )
+    if not np.any(valid):
+        logging.warning('No paired ignition delays are available for IDT error calculation.')
+        return 100.0
+
+    return 100 * np.max(
+        np.abs(metrics_original[valid] - metrics_test[valid]) / metrics_original[valid]
+    )
 
 def calculate_error_psr(metrics_original, metrics_test):
     
@@ -445,37 +494,27 @@ def sample_metrics(model, ignition_conditions=[], psr_conditions=[], plflame_con
 
 
     if ignition_conditions:
+        cache_path = _ignition_cache_path(
+            model, ignition_conditions, phase_name, path, purpose='idt'
+        )
         
-        exists_output = os.path.isfile(data_files['output_ignition'])
-        if reuse_saved and exists_output:
-            ignition_delays = np.genfromtxt(data_files['output_ignition'], delimiter=',', ndmin=1)
-            #print('ig dl:    ', ignition_delays)
-            #print('len ig dl:    ', len(ignition_delays))
-        
-        if reuse_saved and len(ignition_delays) == len(ignition_conditions):
-            logging.info('Reusing existing autoignition samples for the starting model.')
+        simulations = []
+        for idx, case in enumerate(ignition_conditions):
+            simulations.append([
+                Simulation(idx, case, model, phase_name=phase_name, path=cache_path), idx
+                ])
+
+        jobs = tuple(simulations)
+        if num_threads == 1:
+            results = [ignition_worker(job) for job in jobs]
         else:
-            simulations = []
-            for idx, case in enumerate(ignition_conditions):
-                simulations.append([
-                    Simulation(idx, case, model, phase_name=phase_name, path=path), idx
-                    ])
-
-            jobs = tuple(simulations)
-            if num_threads == 1:
-                results = []
-                for job in jobs:
-                    results.append(ignition_worker(job))
-            else:
-                pool = multiprocessing.Pool(processes=num_threads)
+            with multiprocessing.Pool(processes=num_threads) as pool:
                 results = pool.map(ignition_worker, jobs)
-                pool.close()
-                pool.join()
 
-            results = {key:val for k in results for key, val in k.items()}
-            ignition_delays = np.zeros(len(results))
-            for idx, ignition_delay in results.items():
-                ignition_delays[idx] = ignition_delay
+        results = {key: val for result in results for key, val in result.items()}
+        ignition_delays = np.zeros(len(results))
+        for idx, ignition_delay in results.items():
+            ignition_delays[idx] = ignition_delay if ignition_delay > 0.0 else np.nan
             
             
         #return ignition_delays
@@ -863,8 +902,9 @@ def sample(model, ignition_conditions=[], psr_conditions=[], plflame_conditions=
     
     Returns
     -------
-    tuple of numpy.ndarray
-        Metrics, and sampled data
+    tuple
+        Ignition metrics, PSR/flame metrics, sampled states, and ignition
+        conditions that successfully ignited in the detailed mechanism.
 
     """
     
@@ -876,6 +916,7 @@ def sample(model, ignition_conditions=[], psr_conditions=[], plflame_conditions=
         num_threads = multiprocessing.cpu_count()-1 or 1
 
     ignition_delays = np.zeros(len(ignition_conditions))
+    valid_ignition_conditions = []
     ignition_data = []
     psr_X_arr = []
     psr_data = [] 
@@ -893,66 +934,64 @@ def sample(model, ignition_conditions=[], psr_conditions=[], plflame_conditions=
     # |___|____/ |_|  
   
     if ignition_conditions:
+        cache_path = _ignition_cache_path(
+            model, ignition_conditions, phase_name, path, purpose='trajectory'
+        )
     
         
-        # check for presence of data and output files; if present, reuse.
-        matches_number = False
-        matches_shape = False
-        exists_data = os.path.isfile(data_files['data_ignition'])
-        exists_output = os.path.isfile(data_files['output_ignition'])
-        if exists_data and exists_output:
-            ignition_delays = np.genfromtxt(data_files['output_ignition'], delimiter=',')
-            ignition_data = np.genfromtxt(data_files['data_ignition'], delimiter=',')
-            # need to check that saved data at least matches the number of cases
-            matches_number = (
-                ignition_delays.size == len(ignition_conditions) and 
-                ignition_data.shape[0] / 20 == len(ignition_conditions)
-                )
-            
-            # also check that expected data is right shape (e.g., in case number of species 
-            # has changed if running a new model)
-            gas = ct.Solution(model, phase_name)
-            matches_shape = ignition_data.shape[1] == 2 + gas.n_species
-        aux_skip_reuse = 1
-        #if matches_number and matches_shape:
-        if aux_skip_reuse==1:
-            #logging.info('Reusing existing autoignition samples for the starting model.')
-        #else:
-         #   logging.info('Running autoignition simulations for starting model.')
-            stop_at_ignition = False
-            simulations = []
-            for idx, case in enumerate(ignition_conditions):
-                simulations.append(
-                    [Simulation(idx, case, model, phase_name=phase_name, path=path), stop_at_ignition
-                ])
+        # Each worker reuses its matching HDF5 case or runs that case if missing.
+        stop_at_ignition = False
+        simulations = []
+        for idx, case in enumerate(ignition_conditions):
+            simulations.append(
+                [Simulation(idx, case, model, phase_name=phase_name, path=cache_path), stop_at_ignition
+            ])
 
-            jobs = tuple(simulations)
-            if num_threads == 1:
-                results = []
-                for job in jobs:
-                    results.append(simulation_worker(job))
-            else:
-                pool = multiprocessing.Pool(processes=num_threads)
-                results = pool.map(simulation_worker, jobs)
-                pool.close()
-                pool.join()
-            #print('results:  ', vars(results[0]))
-            ignition_delays = np.zeros(len(ignition_conditions))
-            ignition_data = []     
-            for idx, sim in enumerate(results):
-                ignition_delays[idx], data = sim.process_results()
-                ignition_data += list(data)
-                data_conc += list(data)
-                sim.clean()
-                #print(idx, len(results), len(data), len(ignition_data))
+        jobs = tuple(simulations)
+        if num_threads == 1:
+            results = []
+            for job in jobs:
+                results.append(simulation_worker(job))
+        else:
+            pool = multiprocessing.Pool(processes=num_threads)
+            results = pool.map(simulation_worker, jobs)
+            pool.close()
+            pool.join()
+        #print('results:  ', vars(results[0]))
+        successful_delays = []
+        ignition_data = []
+        failed_cases = []
+        for idx, sim in enumerate(results):
+            ignition_delay, data = sim.process_results()
+            if not np.isfinite(ignition_delay) or ignition_delay <= 0.0:
+                failed_cases.append((idx, ignition_conditions[idx]))
+                continue
 
-            ignition_data_aux = np.array(ignition_data)
-            
+            valid_ignition_conditions.append(ignition_conditions[idx])
+            successful_delays.append(ignition_delay)
+            ignition_data += list(data)
+            data_conc += list(data)
+            #print(idx, len(results), len(data), len(ignition_data))
+
+        ignition_delays = np.asarray(successful_delays, dtype=float)
+        if failed_cases:
+            failed_descriptions = [
+                f'case {idx} (T={case.temperature:g} K, P={case.pressure:g} atm)'
+                for idx, case in failed_cases
+            ]
+            logging.warning(
+                'Excluding detailed-mechanism cases with no ignition from reduction '
+                'metrics and sampled states: %s',
+                ', '.join(failed_descriptions),
+            )
+
+        ignition_data_aux = np.array(ignition_data)
 
 
-            np.savetxt(data_files['data_ignition'], ignition_data_aux, delimiter=',')
-            np.savetxt(data_files['output_ignition'], ignition_delays, delimiter=',')
-        
+
+        np.savetxt(data_files['data_ignition'], ignition_data_aux, delimiter=',')
+        np.savetxt(data_files['output_ignition'], ignition_delays, delimiter=',')
+
         #return ignition_delays, ignition_data
 
     # ==========================================================================
@@ -1113,5 +1152,12 @@ def sample(model, ignition_conditions=[], psr_conditions=[], plflame_conditions=
     #print('plflame_lbv inside sample:      ', plflame_lbv)
     
     #print('data conc        :', data_conc)
-    return (ignition_delays, psr_X_arr, plflame_lbv, data_conc)
+    if ignition_conditions and not valid_ignition_conditions and data_conc.size == 0:
+        raise ValueError(
+            'No detailed-mechanism ignition cases succeeded and no other '
+            'sampled states are available to build reduction matrices.'
+        )
+
+    return (ignition_delays, psr_X_arr, plflame_lbv, data_conc,
+            valid_ignition_conditions)
           

@@ -14,7 +14,13 @@ from .console import console, logger
 from .model_manager import ModelManager
 from .project_manager import ProjectManager
 from .state import AgentState, ChatMessage, ToolEvent
-from .tools import CombustionTools, ToolCall, ToolRegistry, _json_from_reply
+from .tools import (
+    CombustionTools,
+    ToolArgumentError,
+    ToolCall,
+    ToolRegistry,
+    _json_from_reply,
+)
 
 
 ORCHESTRATOR_SYSTEM_PROMPT = """You are the orchestrator for a combustion mechanism reduction assistant.
@@ -28,11 +34,18 @@ the best candidate using the measured metrics and explain the trade-off. With no
 criteria supplied, the tool's ranking rule favors lowest IDT error, then smaller species and
 reaction percentages. If the user's latest message corrects established values, use
 modify_input_parameters. Keep questions concise and ask only what is needed to continue.
+If a tool returns an error with retryable=true, correct the call and retry once; if it fails
+again, ask the user for clarification or provide a final response instead of repeating it.
 
 Return exactly one JSON object in one of these forms:
 {"action":"tool_call","tool":"registered_tool_name","arguments":{...}}
 {"action":"final","response":"user-facing message"}
 """
+
+DEFAULT_DATABASE_PATH = "data/database/mechanisms.json"
+
+def default_database_path() -> str:
+    return os.environ.get("COMBUSTION_DATABASE_PATH", DEFAULT_DATABASE_PATH)
 
 
 def default_model_specs() -> dict[str, dict[str, Any]]:
@@ -61,13 +74,13 @@ def default_model_specs() -> dict[str, dict[str, Any]]:
         if saved_prompt.is_file():
             extractor_system_prompt = str(saved_prompt)
     specs: dict[str, dict[str, Any]] = {
-        "orchestrator": {"model": orchestrator, "multimodal": "Qwen3.8" in orchestrator,
+        "orchestrator": {"model": orchestrator, "multimodal": "Qwen3.8" in orchestrator, # multimodal should maybe be set explicitly
                          "quantization": "4bit", "compute_dtype": "bfloat16"},
         "parameter_extractor": {"model": extractor, "adapter": adapter,
                                 "system_prompt_path": extractor_system_prompt,
                                 "quantization": "4bit", "compute_dtype": "bfloat16"},
         # Parameter editing can use the extractor model until a separate editor is configured.
-        "parameter_editor": {"alias_of": "parameter_extractor"},
+        "parameter_editor": {"alias_of": "parameter_extractor"}, # problem with the prompt since it is then using the prompt of the extractor?
     }
     editor = os.environ.get("COMBUSTION_EDITOR_MODEL")
     if editor:
@@ -77,14 +90,14 @@ def default_model_specs() -> dict[str, dict[str, Any]]:
 
 
 class Agent:
-    """A bounded tool loop. LangGraph is not needed for this linear control pattern."""
+    """A bounded tool loop."""
 
     def __init__(self, model_name: str | None = None, model_opening_message: str = "",
                  model_opening_message_criteria: str = "", model_opening_message_iteration: str = "",
-                 database_path: str = "data/database/2026-09-14-database-mechanisms-H2-NH3-preliminary.json",
+                 database_path: str | None = None,
                  project_path: str = "projects/", model_specs: dict[str, dict[str, Any]] | None = None,
                  max_tool_steps: int = 12):
-        self.database_path = database_path
+        self.database_path = database_path or default_database_path()
         self.max_tool_steps = max_tool_steps
         specs = model_specs or default_model_specs()
         if model_name:
@@ -123,9 +136,14 @@ class Agent:
         except KeyboardInterrupt:
             console.print("\n[yellow]Conversation interrupted.[/yellow]")
         finally:
+            if state.status == "running":
+                state.recompute_status()
+                self._save_state(state)
             self.model_manager.unload_model()
 
     def _run_turn(self, state: AgentState) -> None:
+        last_failed_call: tuple[str, str] | None = None
+        consecutive_identical_failures = 0
         for step in range(self.max_tool_steps):
             reply = self.model_manager.generate(
                 "orchestrator", self._orchestrator_messages(state),
@@ -152,18 +170,46 @@ class Agent:
                 self._save_state(state)
                 return
 
-            tool = self.registry.get(decision.tool)
-            console.print(f"[bold cyan]Running {tool.name}...[/bold cyan]")
+            call_signature = (
+                decision.tool,
+                json.dumps(decision.arguments, sort_keys=True, separators=(",", ":")),
+            )
+            tool = None
             try:
-                result = self.registry.call(tool.name, decision.arguments, state)
+                tool = self.registry.get(decision.tool)
+                console.print(f"[bold cyan]Running {tool.name}...[/bold cyan]")
+                result = self.registry.call(decision.tool, decision.arguments, state)
+                last_failed_call = None
+                consecutive_identical_failures = 0
+            except ToolArgumentError as exc:
+                result = {"error": str(exc), "retryable": True}
+                if call_signature == last_failed_call:
+                    consecutive_identical_failures += 1
+                else:
+                    last_failed_call = call_signature
+                    consecutive_identical_failures = 1
             except Exception as exc:
-                logger.exception("Tool %s failed", tool.name)
+                logger.exception("Tool %s failed", decision.tool)
                 result = {"error": f"{type(exc).__name__}: {exc}"}
                 state.status = "error"
-            state.tool_history.append(ToolEvent(tool=tool.name, arguments=decision.arguments, result=result))
+                last_failed_call = None
+                consecutive_identical_failures = 0
+            state.tool_history.append(ToolEvent(
+                tool=decision.tool, arguments=decision.arguments, result=result
+            ))
             self._save_state(state)
 
-            if tool.name == "Ask_question_to_user":
+            if consecutive_identical_failures >= 2:
+                message = (
+                    "That tool call failed twice with the same error. Please clarify the "
+                    "request or provide the missing details."
+                )
+                self._show(message)
+                state.conversation_history.append(ChatMessage(role="assistant", content=message))
+                self._save_state(state)
+                return
+
+            if tool is not None and tool.name == "Ask_question_to_user":
                 answer = questionary.text(result["question"]).ask()
                 if answer is None:
                     return
@@ -192,10 +238,17 @@ class Agent:
         return messages
 
     def _load_state(self, project_id: str, new_project: bool) -> AgentState:
+        """ Load the agent state from the project directory, or initialize a new state if none exists."""
         path = Path(self.project_manager.selected_project_path) / "session_state.json"
         if path.is_file():
             state = AgentState.model_validate_json(path.read_text(encoding="utf-8"))
             state.project_id = project_id
+            if state.status == "running":
+                state.recompute_status()
+                state.validation_messages.append(
+                    "The previous DRGEP run was interrupted before it finished and "
+                    "recorded no results. Only start it again if the user asks."
+                )
             return state
         state = AgentState(project_id=project_id)
         if not new_project:

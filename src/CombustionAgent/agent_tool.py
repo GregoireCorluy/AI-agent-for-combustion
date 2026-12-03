@@ -19,7 +19,7 @@ from pymars.drgep import retrieve_next_ID
 
 ## Pymars log
 
-logging.basicConfig(level=logging.INFO)
+#logging.basicConfig(level=logging.INFO)
 
 def create_range(start, end, step):
     if start == end:
@@ -203,7 +203,7 @@ def create_fuel_sweep(fuel: list[FuelComponent]) -> list[dict[str, float]]:
 
     user_fraction = (component_1.fraction, component_2.fraction)
 
-    if user_fraction not in sweep:
+    if not any(np.allclose(user_fraction, point) for point in sweep):
         sweep.append(user_fraction)
 
     return [

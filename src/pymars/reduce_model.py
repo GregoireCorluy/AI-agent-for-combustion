@@ -102,3 +102,16 @@ def trim(initial_model_file, exclusion_list, new_model_file, phase_name=''):
         new_solution.name = os.path.basename(new_model_file)[0]
 
     return new_solution
+
+
+def reduced_model_path(model_file, error_limit, n_species, id=''):
+    """Build and prepare the standard output path for a reduced mechanism."""
+    today = date.today().strftime('%Y-%m-%d')
+    stem = os.path.splitext(os.path.basename(os.fspath(model_file)))[0]
+    identifier = f'{id}-' if id else ''
+    output_dir = os.path.join('outputs', 'reduced_mechanisms')
+    os.makedirs(output_dir, exist_ok=True)
+    return os.path.join(
+        output_dir,
+        f'{today}-{identifier}{stem}-error{error_limit}-reduced_{n_species}.yaml',
+    )

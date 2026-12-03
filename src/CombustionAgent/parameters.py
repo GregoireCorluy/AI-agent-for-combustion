@@ -65,6 +65,8 @@ class MechanismMetrics(BaseModel):
     remaining_species_percent: float
     remaining_reactions_percent: float
 
+    # add later for 1D simulation metrics, e.g., flame speed, extinction strain rate, etc.
+
 class RefinementResult(BaseModel):
     diagnosis: str
     reasoning: str

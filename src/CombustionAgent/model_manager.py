@@ -80,7 +80,7 @@ class ModelManager:
 
         adapter = spec.get("adapter")
         if adapter:
-            model = PeftModel.from_pretrained(model, adapter)
+            model = PeftModel.from_pretrained(model, adapter) # combination of base model and adapter
         model.eval()
         if hasattr(processor, "pad_token") and processor.pad_token is None:
             processor.pad_token = processor.eos_token

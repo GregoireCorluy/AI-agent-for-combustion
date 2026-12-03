@@ -6,10 +6,10 @@ import pickle
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
-from jsonschema import validate as validate_json_schema
+from jsonschema import Draft202012Validator
 
 from .agent_tool import AgentToolMechReduction
 from .model_manager import ModelManager
@@ -19,10 +19,18 @@ from .state import AgentState
 
 
 class ToolCall(BaseModel):
-    action: str
+    action: Literal["tool_call", "final"]
     tool: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     response: str | None = None
+
+
+class ToolArgumentError(Exception):
+    """Invalid tool selection or arguments from the orchestrator."""
+
+
+class UnknownToolError(ToolArgumentError):
+    """The orchestrator selected a tool that is not registered."""
 
 
 @dataclass
@@ -45,26 +53,53 @@ class ToolRegistry:
     def get(self, name: str) -> RegisteredTool:
         try:
             return self._tools[name]
-        except KeyError as exc:
-            raise ValueError(f"Unknown tool {name!r}") from exc
+        except KeyError:
+            raise UnknownToolError(
+                f"Unknown tool {name!r}. Available tools: {sorted(self._tools)}"
+            ) from None
 
     def descriptions(self) -> list[dict[str, Any]]:
         return [{"name": t.name, "description": t.description,
                  "parameters": t.parameters} for t in self._tools.values()]
 
-    def call(self, name: str, arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:
+    def call(self, name: str, arguments: dict[str, Any], state: AgentState) -> dict[str, Any]: # not clear what this is used for
+        """ Invoke a registered tool by name, validating arguments against its schema."""
         tool = self.get(name)
-        validate_json_schema(instance=arguments, schema=tool.parameters)
+        errors = sorted(
+            Draft202012Validator(tool.parameters).iter_errors(arguments),
+            key=lambda error: tuple(str(part) for part in error.path),
+        )
+        if errors:
+            problems = []
+            for error in errors[:5]:
+                where = ".".join(str(part) for part in error.path) or "(root)"
+                message = " ".join(error.message.split())
+                if len(message) > 240:
+                    message = message[:237] + "..."
+                problems.append(f"{where}: {message}")
+
+            expected = json.dumps(
+                tool.parameters.get("properties", {}),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            if len(expected) > 1200:
+                expected = expected[:1197] + "..."
+            required = tool.parameters.get("required", [])
+            raise ToolArgumentError(
+                f"Invalid arguments for {name}: {'; '.join(problems)}. "
+                f"Expected properties: {expected}. Required: {required}."
+            )
         return tool.handler(arguments, state)
 
 
 def _json_from_reply(reply: str) -> dict[str, Any]:
     """Parse a JSON object from a model reply, tolerating a fenced response."""
     cleaned = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE) # strip code fences
     decoder = json.JSONDecoder()
     for start, char in enumerate(cleaned):
-        if char != "{":
+        if char != "{": # move till it detects the first opening brace of a JSON object
             continue
         try:
             value, _ = decoder.raw_decode(cleaned[start:])
@@ -93,7 +128,7 @@ def _json_safe(value: Any) -> Any:
 class CombustionTools:
     """Domain tool implementations, independent of the orchestration loop."""
 
-    REQUIRED_FOR_DRGEP = (
+    REQUIRED_FOR_DRGEP = ( # later add also for flamelet temperature
         "mechanism", "fuel", "pressure_start", "pressure_end", "pressure_unit",
         "temperature_autoignition_start", "temperature_autoignition_end",
         "temperature_unit", "equivalence_ratio_start", "equivalence_ratio_end",
@@ -223,7 +258,7 @@ class CombustionTools:
                       "\nLATEST MESSAGE:\n" + state.user_message)
         reply = self.models.generate("parameter_extractor", [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt}], max_new_tokens=1200, do_sample=False)
+            {"role": "user", "content": prompt}], max_new_tokens=5000, do_sample=False)
         data = _json_from_reply(reply)
         candidate = InputParameters.model_validate(data.get("input_parameters", data))
         merged = self._merge(state.input_parameters, candidate)
@@ -240,7 +275,7 @@ class CombustionTools:
                   "\nINSTRUCTION:\n" + instruction)
         reply = self.models.generate("parameter_editor", [
             {"role": "system", "content": "You precisely edit structured combustion parameters."},
-            {"role": "user", "content": prompt}], max_new_tokens=1600, do_sample=False)
+            {"role": "user", "content": prompt}], max_new_tokens=5000, do_sample=False)
         data = _json_from_reply(reply)
         candidate = InputParameters.model_validate(data.get("input_parameters", data))
         result = self._validate_and_update(self._merge(state.input_parameters, candidate), state)

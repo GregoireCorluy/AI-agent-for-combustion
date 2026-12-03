@@ -2,6 +2,7 @@
 """
 import os
 import re
+import tempfile
 from datetime import date
 import logging
 from collections import deque
@@ -20,7 +21,7 @@ import cantera as ct
 
 
 from .sampling import sample, sample_metrics, calculate_error, calculate_error_psr, calculate_error_plflame
-from .reduce_model import trim, ReducedModel
+from .reduce_model import trim, ReducedModel, reduced_model_path
 
 
 def mod_dijkstra(G, source, get_weight, pred=None, paths=None, 
@@ -355,18 +356,13 @@ def reduce_drgep(model_file, species_safe, threshold, importance_coeffs, ignitio
     #        print(r, spcs)
     #print(reduced_model.n_species, reduced_model.n_reactions)
     #print(solution.n_species, solution.n_reactions)
-    today = date.today().strftime("%Y-%m-%d")
-    
-    path_reduced_model = 'outputs/reduced_mechanisms/'
-    reduced_model_filename = path_reduced_model + today + f"-{id}-" +  f'{model_file.removeprefix("data/detailed_mechanisms/").removesuffix(".yaml")}-error{error_limit}-reduced_{reduced_model.n_species}.yaml'
-    reduced_model.write_yaml(reduced_model_filename)
-    #print('------', reduced_model_filename)
-
-
-    reduced_model_metrics_idt, reduced_model_metrics_psr, reduced_model_metrics_plflame = sample_metrics(
-        reduced_model_filename, ignition_conditions, psr_conditions, plflame_conditions, phase_name=phase_name, 
-        num_threads=num_threads, path=path
-        )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        candidate_file = os.path.join(tmp_dir, f'reduced_{reduced_model.n_species}.yaml')
+        reduced_model.write_yaml(candidate_file)
+        reduced_model_metrics_idt, reduced_model_metrics_psr, reduced_model_metrics_plflame = sample_metrics(
+            candidate_file, ignition_conditions, psr_conditions, plflame_conditions,
+            phase_name=phase_name, num_threads=num_threads, path=path
+            )
 
 
     error_idt=0
@@ -386,7 +382,7 @@ def reduce_drgep(model_file, species_safe, threshold, importance_coeffs, ignitio
 
 
     return ReducedModel(
-        model=reduced_model, filename=reduced_model_filename, 
+        model=reduced_model, filename='',
         error_idt=error_idt, error_psr=error_psr , error_plflame=error_plflame
         )
 
@@ -441,9 +437,12 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
     # (e.g, ignition delays). Also produce adjacency matrices for graphs, which
     # will be used to produce graphs for any threshold value.
     
-    sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame, sampled_data = sample(
+    (sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame,
+     sampled_data, valid_ignition_conditions) = sample(
         model_file, ignition_conditions, psr_conditions, plflame_conditions, phase_name=phase_name, num_threads=num_threads, path=path
         )
+    # Keep downstream sensitivity analysis aligned with the detailed-model baseline.
+    ignition_conditions[:] = valid_ignition_conditions
 
     
 
@@ -463,77 +462,51 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
     logging.info(45 * '-')
     logging.info('Threshold | Number of species | Max error idt (%) | Max error psr (%) | Max error lbv (%)' )
 
-    # start with detailed (starting) model
-    previous_model = ReducedModel(model=solution, filename=model_file, error_idt=0.0, error_psr=0.0, error_plflame=0.0)
-
-    first = True
-    error_current_idt = 0.0
-    error_current_psr = 0.0
-    error_current_plflame = 0.0
-
-
+    # Keep the last candidate that satisfies every configured error limit.
+    best = ReducedModel(model=solution, filename=model_file, error_idt=0.0,
+                        error_psr=0.0, error_plflame=0.0)
+    accepted_any = False
     threshold = 0.01
     threshold_increment = 0.01
-    while error_current_idt <= error_limit and error_current_psr <= error_limit and error_current_plflame <= error_limit:
 
-        
-        reduced_model = reduce_drgep(
-            model_file, species_safe, threshold, importance_coeffs, ignition_conditions, psr_conditions, plflame_conditions,
-            sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame, phase_name=phase_name, previous_model=previous_model, 
-            num_threads=num_threads, path=path, id=id, error_limit=error_limit
-            )
-        error_current_idt = reduced_model.error_idt
-        error_current_psr = reduced_model.error_psr
-        error_current_plflame = reduced_model.error_plflame
+    while threshold <= 1.0:
+        candidate = reduce_drgep(
+            model_file, species_safe, threshold, importance_coeffs,
+            ignition_conditions, psr_conditions, plflame_conditions,
+            sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame,
+            phase_name=phase_name, previous_model=best, num_threads=num_threads,
+            path=path, id=id, error_limit=error_limit
+        )
+        over_limit = (
+            candidate.error_idt > error_limit
+            or candidate.error_psr > error_limit
+            or candidate.error_plflame > error_limit
+        )
 
-
-        num_species = reduced_model.model.n_species
-
-      
-
-        # reduce threshold if past error limit on first iteration
-        if first and (error_current_idt > error_limit or error_current_psr > error_limit or error_current_plflame > error_limit):
-            error_current_idt = 0.0
-            error_current_psr = 0.0
-            error_current_plflame = 0.0
-
-
-            threshold /= 10
-            threshold_increment /= 10
-            if threshold <= 1e-6:
-                raise SystemExit(
-                    'Threshold value dropped below 1e-6 without producing viable reduced model'
+        if over_limit:
+            if not accepted_any:
+                threshold /= 10
+                threshold_increment /= 10
+                if threshold <= 1e-6:
+                    raise SystemExit(
+                        'Threshold value dropped below 1e-6 without producing viable reduced model'
                     )
-            logging.info('Threshold value too high, reducing by factor of 10')
-            continue
-        
-        logging.info(f'{threshold:^9.2e} | {num_species:^17} | {error_current_idt:^17.2f} | {error_current_psr:^17.2f}| {error_current_plflame:^17.2f}')
+                logging.info('Threshold value too high, reducing by factor of 10')
+                continue
+            break
 
+        logging.info(
+            f'{threshold:^9.2e} | {candidate.model.n_species:^17} | '
+            f'{candidate.error_idt:^17.2f} | {candidate.error_psr:^17.2f} | '
+            f'{candidate.error_plflame:^17.2f}'
+        )
+        best = candidate
+        accepted_any = True
         threshold += threshold_increment
-        first = False
 
-        # cleanup files
-        if previous_model.model.n_species != reduced_model.model.n_species:
-            os.remove(reduced_model.filename)
-        
-        previous_model = ReducedModel(
-            model=reduced_model.model, filename=reduced_model.filename, 
-            error_idt=reduced_model.error_idt, error_psr=reduced_model.error_psr,  error_plflame=reduced_model.error_plflame, limbo_species=reduced_model.limbo_species
-            )
-    
-    if reduced_model.error_psr > error_limit or reduced_model.error_idt > error_limit  or reduced_model.error_plflame > error_limit:
-        threshold -= (2 * threshold_increment)
-        reduced_model = reduce_drgep(
-            model_file, species_safe, threshold, importance_coeffs, ignition_conditions, psr_conditions, plflame_conditions,
-            sampled_metrics_idt, sampled_metrics_psr,  sampled_metrics_plflame, phase_name=phase_name, num_threads=num_threads, path=path, id=id, error_limit=error_limit
-            )
-    else:
-        #soln2cti.write(reduced_model, f'reduced_{reduced_model.model.n_species}.cti', path=path)
-
-        ##############################
-        #POTENTIAL PROBLEM HERE LATER#
-        ##############################
-        reduced_model.write_yaml(f'reduced_{reduced_model.model.n_species}.yaml')
+    final_file = reduced_model_path(model_file, error_limit, best.model.n_species, id=id)
+    best.model.write_yaml(final_file)
+    reduced_model = best._replace(filename=final_file)
 
     if threshold_upper:
         for sp in reduced_model.model.species_names:

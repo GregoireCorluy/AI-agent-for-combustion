@@ -7,11 +7,13 @@ from .parameters import InputParameters
 
 
 class ChatMessage(BaseModel):
+    """ A single message in the conversation history, either from the user or the agent."""
     role: Literal["user", "assistant"]
     content: str
 
 
 class ToolEvent(BaseModel):
+    """A single tool invocation event, including the tool name, arguments, and result."""
     tool: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     result: dict[str, Any] = Field(default_factory=dict)
@@ -33,6 +35,22 @@ class AgentState(BaseModel):
     status: Literal["collecting_inputs", "ready", "running", "completed", "error"] = "collecting_inputs"
     pending_question: str | None = None
 
+    @staticmethod
+    def _compact_event(event: ToolEvent) -> dict[str, Any]:
+        result = event.result
+        summary: dict[str, Any] = {"tool": event.tool, "arguments": event.arguments}
+        if "error" in result:
+            summary["error"] = str(result["error"])[:500]
+            if "retryable" in result:
+                summary["retryable"] = bool(result["retryable"])
+        elif event.tool in {"retrieve_input_parameters", "modify_input_parameters"}:
+            summary["outcome"] = "parameters updated; see input_parameters and validation fields above"
+        elif event.tool == "Run_DRGEP":
+            summary["outcome"] = "completed; see reduction_results above"
+        elif event.tool == "Ask_question_to_user":
+            summary["question"] = result.get("question")
+        return summary
+
     def orchestrator_view(self) -> dict[str, Any]:
         """Return a compact, JSON-safe view for the orchestrator prompt."""
         return {
@@ -45,5 +63,11 @@ class AgentState(BaseModel):
             "reduction_results": self.reduction_results,
             "recommended_mechanism": self.recommended_mechanism,
             "recent_conversation": [m.model_dump() for m in self.conversation_history[-8:]],
-            "recent_tool_results": [e.model_dump(mode="json") for e in self.tool_history[-5:]],
+            "recent_tool_results": [self._compact_event(e) for e in self.tool_history[-5:]],
         }
+
+    def recompute_status(self) -> None:
+        if self.missing_required_fields or self.validation_errors:
+            self.status = "collecting_inputs"
+        else:
+            self.status = "ready"

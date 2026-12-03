@@ -14,6 +14,7 @@ class ParameterValidator:
         self.mechanism_dir = Path(mechanism_dir)
 
     def validate(self, params):
+        params = params.model_copy(deep=True)
         messages = []
         params, current = self.convert_mechanism_name(params); messages.extend(current)
         database = MechanismDatabase(self.database_path)
@@ -28,6 +29,7 @@ class ParameterValidator:
     def validate_species(self,
                         input_parameters: InputParameters,
                         ) -> tuple[InputParameters, list[str]]:
+        """ Validates the species in the input parameters against the mechanism's species."""
 
         messages = []
 
@@ -240,19 +242,19 @@ class ParameterValidator:
                     "psi": "psi",
                     "psia": "psi",
                     "psi a": "psi",
-                    "psig": "psi",
-                    "psi g": "psi",
+                    "psig": "psig",
+                    "psi g": "psig",
                     "pounds per square inch": "psi",
                     "pound per square inch": "psi",
                     "pounds per square inch absolute": "psi",
-                    "pounds per square inch gauge": "psi",
+                    "pounds per square inch gauge": "psig",
 
                     # KSI
                     "ksi": "ksi",
                     "ksia": "ksi",
                     "ksi a": "ksi",
-                    "ksig": "ksi",
-                    "ksi g": "ksi",
+                    "ksig": "ksig",
+                    "ksi g": "ksig",
                     "kilopound per square inch": "ksi",
                     "kilopounds per square inch": "ksi",
                     "kip per square inch": "ksi",
@@ -295,6 +297,7 @@ class ParameterValidator:
                     "torr": 1.333223684e-3,
                     "mmhg": 1.333223684e-3,
                 }
+                gauge_units = {"psig", "ksig"}
 
                 if unit not in pressure_to_bar:
                     messages.append(
@@ -309,16 +312,17 @@ class ParameterValidator:
                     
                 else:
                     factor = pressure_to_bar[unit]
+                    offset = 1.01325 if unit in gauge_units else 0.0
 
                     old_start = input_parameters.pressure_start
                     old_end = input_parameters.pressure_end
                     old_unit = input_parameters.pressure_unit
 
                     if old_start is not None:
-                        input_parameters.pressure_start *= factor
+                        input_parameters.pressure_start *= factor + offset
 
                     if old_end is not None:
-                        input_parameters.pressure_end *= factor
+                        input_parameters.pressure_end *= factor + offset
 
                     input_parameters.pressure_unit = "bar"
 

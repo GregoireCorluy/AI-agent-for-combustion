@@ -1,6 +1,7 @@
 """Module containing Path Flux Analysis (PFA) reduction method."""
 import logging
 import os
+import tempfile
 import networkx
 import numpy as np
 import cantera as ct
@@ -11,7 +12,7 @@ import psutil
 #from .reduce_model import trim, ReducedModel
 
 from .sampling import sample, sample_metrics, calculate_error, calculate_error_psr, calculate_error_plflame
-from .reduce_model import trim, ReducedModel
+from .reduce_model import trim, ReducedModel, reduced_model_path
 
 
 def create_pfa_matrix(state, solution):
@@ -217,15 +218,13 @@ def reduce_pfa(model_file, species_targets, species_safe, threshold,
     #    reduced_model, f'reduced_{reduced_model.n_species}.cti', path=path
     #    )
 
-    reduced_model.write_yaml(f'reduced_{reduced_model.n_species}.yaml')
-    reduced_model_filename = f'reduced_{reduced_model.n_species}.yaml'
-
-
-
-    reduced_model_metrics_idt, reduced_model_metrics_psr, reduced_model_metrics_plflame = sample_metrics(
-        reduced_model_filename, ignition_conditions, psr_conditions, plflame_conditions, phase_name=phase_name, 
-        num_threads=num_threads, path=path
-        )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        candidate_file = os.path.join(tmp_dir, f'reduced_{reduced_model.n_species}.yaml')
+        reduced_model.write_yaml(candidate_file)
+        reduced_model_metrics_idt, reduced_model_metrics_psr, reduced_model_metrics_plflame = sample_metrics(
+            candidate_file, ignition_conditions, psr_conditions, plflame_conditions,
+            phase_name=phase_name, num_threads=num_threads, path=path
+            )
 
 
 
@@ -271,7 +270,7 @@ def reduce_pfa(model_file, species_targets, species_safe, threshold,
 
 
     return ReducedModel(
-        model=reduced_model, filename=reduced_model_filename, 
+        model=reduced_model, filename='',
         error_idt=error_idt, error_psr=error_psr, error_plflame=error_plflame, limbo_species=limbo_species
         )
     
@@ -324,10 +323,12 @@ def run_pfa(model_file, ignition_conditions, psr_conditions, plflame_conditions,
     # first, sample thermochemical data and generate metrics for measuring error
     # (e.g, ignition delays). Also produce adjacency matrices for graphs, which
     # will be used to produce graphs for any threshold value.
-    sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame, sampled_data = sample(
+    (sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame,
+     sampled_data, valid_ignition_conditions) = sample(
         model_file, ignition_conditions, psr_conditions, plflame_conditions, phase_name=phase_name, 
         num_threads=num_threads, path=path
         )
+    ignition_conditions[:] = valid_ignition_conditions
 
     mem = psutil.virtual_memory()
 
@@ -344,75 +345,50 @@ def run_pfa(model_file, ignition_conditions, psr_conditions, plflame_conditions,
     logging.info(45 * '-')
     logging.info('Threshold | Number of species | Max error idt (%) | Max error psr (%) | Max error lbv (%)')
 
-    # start with detailed (starting) model
-    previous_model = ReducedModel(model=solution, filename=model_file, error_idt=0.0, error_psr = 0.0, error_plflame = 0.0)
-
-    first = True
-    error_current_idt = 0.0
-    error_current_psr = 0.0
-    error_current_plflame = 0.0
-
+    best = ReducedModel(model=solution, filename=model_file, error_idt=0.0,
+                        error_psr=0.0, error_plflame=0.0)
+    accepted_any = False
     threshold = 0.01
     threshold_increment = 0.01
-    while error_current_psr <= error_limit and error_current_idt <= error_limit  and error_current_plflame <= error_limit:
-        
-        reduced_model = reduce_pfa(
-            model_file, species_targets, species_safe, threshold, matrices, 
+
+    while threshold <= 1.0:
+        candidate = reduce_pfa(
+            model_file, species_targets, species_safe, threshold, matrices,
             ignition_conditions, psr_conditions, plflame_conditions,
-            sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame, phase_name=phase_name, 
-            previous_model=previous_model, 
+            sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame,
+            phase_name=phase_name, previous_model=best,
             threshold_upper=threshold_upper, num_threads=num_threads, path=path
-            )
-        error_current_idt = reduced_model.error_idt
-        error_current_psr = reduced_model.error_psr
-        error_current_plflame = reduced_model.error_plflame
-
-
-        num_species = reduced_model.model.n_species
-
-        # reduce threshold if past error limit on first iteration
-        if first and (error_current_idt > error_limit or error_current_psr > error_limit or error_current_plflame > error_limit):
-            error_current_psr = 0.0
-            error_current_idt = 0.0
-            error_current_plflame = 0.0
-
-
-            threshold /= 10
-            threshold_increment /= 10
-            if threshold <= 1e-5:
-                raise SystemExit(
-                    'Threshold value dropped below 1e-5 without producing viable reduced model'
+        )
+        over_limit = (
+            candidate.error_idt > error_limit
+            or candidate.error_psr > error_limit
+            or candidate.error_plflame > error_limit
+        )
+        if over_limit:
+            if not accepted_any:
+                threshold /= 10
+                threshold_increment /= 10
+                if threshold <= 1e-5:
+                    raise SystemExit(
+                        'Threshold value dropped below 1e-5 without producing viable reduced model'
                     )
-            logging.info('Threshold value too high, reducing by factor of 10')
-            continue
-        
-        logging.info(f'{threshold:^9.2e} | {num_species:^17} | {error_current_idt:^17.2f} | {error_current_psr:^17.2f} | {error_current_plflame:^17.2f}')
+                logging.info('Threshold value too high, reducing by factor of 10')
+                continue
+            break
 
+        logging.info(
+            f'{threshold:^9.2e} | {candidate.model.n_species:^17} | '
+            f'{candidate.error_idt:^17.2f} | {candidate.error_psr:^17.2f} | '
+            f'{candidate.error_plflame:^17.2f}'
+        )
+        best = candidate
+        accepted_any = True
         threshold += threshold_increment
-        first = False
 
-        # cleanup files
-        if previous_model.model.n_species != reduced_model.model.n_species:
-            os.remove(reduced_model.filename)
-        
-        previous_model = ReducedModel(
-            model=reduced_model.model, filename=reduced_model.filename, 
-            error_idt=reduced_model.error_idt, error_psr=reduced_model.error_psr, error_plflame=reduced_model.error_plflame,
-            limbo_species=reduced_model.limbo_species
-            )
-    
-    if reduced_model.error_idt > error_limit or reduced_model.error_psr > error_limit or reduced_model.error_plflame > error_limit:
-        threshold -= (2 * threshold_increment)
-        reduced_model = reduce_pfa(
-            model_file, species_targets, species_safe, threshold, matrices, 
-            ignition_conditions, psr_conditions, plflame_conditions, sampled_metrics_idt, sampled_metrics_psr,
-            sampled_metrics_plflame, phase_name=phase_name,
-            threshold_upper=threshold_upper, num_threads=num_threads, path=path
-            )
-    else:
-        #soln2cti.write(reduced_model, f'reduced_{reduced_model.model.n_species}.cti', path=path)
-        reduced_model.write_yaml(f'reduced_{reduced_model.model.n_species}.yaml')
-    
+    final_file = reduced_model_path(model_file, error_limit, best.model.n_species, id='PFA')
+    best.model.write_yaml(final_file)
+    reduced_model = best._replace(filename=final_file)
+
     logging.info(45 * '-')
     logging.info('PFA reduction complete.')
     logging.info(f'Skeletal model: {reduced_model.model.n_species} species and '

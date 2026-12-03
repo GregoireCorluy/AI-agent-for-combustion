@@ -216,21 +216,18 @@ class Simulation(object):
                         break
                 
                 if step == self.max_steps - 1:
-                    logging.error(
-                        'Maximum number of steps reached before '
-                        f'convergence for ignition case {self.idx}'
+                    if ignition_flag:
+                        logging.error(
+                            'Maximum number of steps reached before '
+                            f'convergence for ignition case {self.idx}'
                         )
-                    raise RuntimeError(
-                        'Maximum number of steps reached before '
-                        f'convergence for ignition case {self.idx}'
-                    )
+                        raise RuntimeError(
+                            'Maximum number of steps reached before '
+                            f'convergence for ignition case {self.idx}'
+                        )
 
             # Write ``table`` to disk
             table.flush()
-
-            if not ignition_flag:
-                logging.error(f'No ignition detected for ignition case {self.idx}')
-                raise RuntimeError(f'No ignition detected for ignition case {self.idx}')
 
         return self.ignition_delay
 
@@ -320,8 +317,27 @@ class Simulation(object):
 
                 idx += 1
                 if idx == 20:
+                    if not ignition_flag:
+                        logging.warning(
+                            'No ignition detected for ignition case %s '
+                            '(T=%s K, P=%s atm); recording zero ignition delay.',
+                            self.idx, self.properties.temperature, self.properties.pressure
+                        )
+                        if skip_data:
+                            return 0.0
+                        return 0.0, np.empty((0, 2 + mass_fractions.shape[1]))
                     self.sampled_data = sampled_data
                     return self.ignition_delay, sampled_data
+
+        if not ignition_flag:
+            logging.warning(
+                'No ignition detected for ignition case %s '
+                '(T=%s K, P=%s atm); recording zero ignition delay.',
+                self.idx, self.properties.temperature, self.properties.pressure
+            )
+            if skip_data:
+                return 0.0
+            return 0.0, np.empty((0, 2 + mass_fractions.shape[1]))
 
     def clean(self):
         """Delete HDF5 file with full integration data.
