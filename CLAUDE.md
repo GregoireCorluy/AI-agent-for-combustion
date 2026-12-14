@@ -1,0 +1,47 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+CombustionAgent: a conversational LLM agent that turns a natural-language description of a combustion case into structured `InputParameters`, validates them deterministically, and runs DRGEP mechanism reduction (via a vendored, modified `pymars`) on detailed Cantera mechanisms. Models run locally through Hugging Face `transformers` (4-bit bitsandbytes, CUDA). A separate `fine-tuning/` subproject trains the QLoRA parameter-extractor adapter used by the agent.
+
+## Setup and running
+
+- Install the package in editable mode from the repo root: `pip install -e .` (packages `CombustionAgent` and `pymars` live under `src/`).
+- `requirements.txt` is a UTF-16 encoded `pip freeze` with CUDA torch (`+cu121`); it does not list everything imported (e.g. `peft`, `jsonschema`). Fine-tuning extras are in `fine-tuning/requirements_finetuning.txt`.
+- **Run everything from the repo root**: code uses CWD-relative paths (`data/detailed_mechanisms/`, `outputs/reduced_mechanisms/`, `temp/`, `projects/`, `models/`, `fine-tuning/outputs/...`).
+- Start the agent: `python scripts/main.py [--orchestrator-model ID] [--database PATH] [--projects DIR]`
+- Environment overrides (see `default_model_specs` in `src/CombustionAgent/agent.py`): `COMBUSTION_ORCHESTRATOR_MODEL` (default `Qwen/Qwen3.8-27B`), `COMBUSTION_EXTRACTOR_MODEL` (default `models/Qwen3-8B`), `COMBUSTION_EXTRACTOR_ADAPTER`, `COMBUSTION_EDITOR_MODEL`, `COMBUSTION_DATABASE_PATH`.
+- There is no test suite, linter or CI. Files in `scripts/*_test.py` are ad-hoc scripts run directly (e.g. `python scripts/mechanism_test.py` runs a real DRGEP reduction; `python scripts/database_test.py` exercises database matching).
+
+## Agent architecture (`src/CombustionAgent/`)
+
+- `agent.py` — `Agent`: a bounded tool loop (`max_tool_steps=12` per user turn). Each step the orchestrator LLM gets a system prompt + tool descriptions + `state.orchestrator_view()` and must return a single JSON object: `{"action":"tool_call",...}` or `{"action":"final",...}`, parsed by `_json_from_reply` (strips `<think>` and code fences). Identical failing tool calls twice in a row abort the turn.
+- `tools.py` — `ToolRegistry` (JSON-schema-validated arguments; invalid args raise `ToolArgumentError`, returned to the model as `retryable`) and `CombustionTools`, which registers: `retrieve_input_parameters`, `modify_input_parameters`, `Run_DRGEP`, `Ask_question_to_user`. New tools are added in `CombustionTools.register`. `REQUIRED_FOR_DRGEP` gates the reduction; `run_drgep` re-validates before running and ranks results by IDT error, then species %, then reactions %.
+- `model_manager.py` — `ModelManager` maps **roles** (`orchestrator`, `parameter_extractor`, `parameter_editor`) to model specs; all roles load eagerly at startup. A spec can be `{"alias_of": other_role}` (the editor currently aliases the extractor). Multimodal checkpoints (Qwen3.8 / `qwen3_5` model type) use `AutoProcessor` + `AutoModelForMultimodalLM`. PEFT adapters are attached if `adapter` is set.
+- Extractor adapter resolution: if `COMBUSTION_EXTRACTOR_ADAPTER` is unset, the agent reads `fine-tuning/outputs/qwen3-8b-qlora/latest_run.json` and uses that run's `adapter/`; the adapter's `system_prompt.txt` becomes the extractor system prompt (keeps inference prompt identical to training).
+- `parameters.py` — `InputParameters` pydantic schema. **This schema is shared with fine-tuning** (imported by `fine-tuning/src`); changing fields affects the training data format and the trained adapter.
+- `parameter_validation.py` — `ParameterValidator.validate`: deterministic pipeline (fuzzy mechanism-name match, application-regime match against the database, unit conversion, fuel/species name standardization, species existence check via Cantera, default retained species). LLM output is always passed through this.
+- `database.py` — `MechanismDatabase` over `data/database/*.json` (generated from the `.xlsx` by `scripts/database_transform_xlsx_to_json.py`).
+- `state.py` — `AgentState`, persisted atomically to `projects/<project>/session_state.json` after every step; `project_manager.py` handles project selection/creation (questionary CLI).
+- `agent_tool.py` — `AgentToolMechReduction.run_drgep`: builds a constant-volume autoignition condition grid (T step 200 K, P step 10, φ step 0.5, two-fuel blends swept in 25% steps; oxidizer air) and runs DRGEP at max IDT errors 5/10/20%. Mechanism name `X` maps to `data/detailed_mechanisms/X.yaml`. Outputs: `outputs/reduced_mechanisms/{meta,metrics}/<date>-<ID>-<mech>-error<N>-*.pkl`. It **wipes `temp/`** on construction.
+
+## pymars (`src/pymars/`)
+
+Vendored and modified copy of pyMARS (DRG, DRGEP, PFA, sampling, sensitivity analysis). The agent calls `pymars.pymars.parse_inputs` and `pymars.drgep.run_drgep` directly; `drgep.retrieve_next_ID` provides run IDs. `pymars_v0.py` and `test.py` are old/experimental.
+
+## Fine-tuning (`fine-tuning/`)
+
+QLoRA SFT of Qwen3-8B to map a case description to `{"input_parameters": {...}}` (see `fine-tuning/README.md` for details). Designed for Linux/WSL with 3 GPUs. From `fine-tuning/`:
+
+- Train (validates data, then `accelerate launch` on 3 GPUs): `bash scripts/run_train.sh`
+- Validate dataset only: `python src/validate_dataset.py --config configs/qlora.yaml`
+- Evaluate adapter / base: `python src/evaluate_model.py --config configs/qlora.yaml --split test [--base-only]`
+- Single inference: `python src/inference.py "description..."`; select a run with `--run-name`.
+
+Each run goes to `outputs/qwen3-8b-qlora/runs/<run-name>/`; `latest_run.json` points to the newest completed run (which the agent picks up automatically). Thinking is disabled in training, evaluation and inference prompts.
+
+## Untracked/ignored directories
+
+`models/` (local HF snapshots, e.g. `models/Qwen3-8B`), `outputs/`, `projects/`, `temp/`, `old/`, `bash/` (cluster rsync script) are gitignored.
