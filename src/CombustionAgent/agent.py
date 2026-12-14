@@ -50,7 +50,7 @@ def default_database_path() -> str:
 
 def default_model_specs() -> dict[str, dict[str, Any]]:
     """Role configuration; environment variables allow replacing or extending models."""
-    orchestrator = os.environ.get("COMBUSTION_ORCHESTRATOR_MODEL", "Qwen/Qwen3.8-27B")
+    orchestrator = os.environ.get("COMBUSTION_ORCHESTRATOR_MODEL", "Qwen/Qwen3.8-4B") #reset to Qwen3.8-27B when available
     extractor = os.environ.get("COMBUSTION_EXTRACTOR_MODEL", "models/Qwen3-8B")
     adapter = os.environ.get("COMBUSTION_EXTRACTOR_ADAPTER")
     if not adapter:
