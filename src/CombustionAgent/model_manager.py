@@ -9,6 +9,22 @@ import torch
 from peft import PeftModel
 from transformers import AutoConfig, AutoModelForCausalLM, AutoProcessor, AutoTokenizer, BitsAndBytesConfig
 
+from .console import logger
+
+# Config attributes that only exist on checkpoints with non-text encoders.
+_MULTIMODAL_CONFIG_KEYS = ("vision_config", "audio_config", "visual")
+
+
+def _is_multimodal(config: Any) -> bool:
+    """Detect a multimodal checkpoint from its config rather than its name."""
+    if any(getattr(config, key, None) is not None for key in _MULTIMODAL_CONFIG_KEYS):
+        return True
+    try:
+        from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
+    except ImportError:
+        return False
+    return getattr(config, "model_type", None) in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
+
 
 @dataclass
 class LoadedModel:
@@ -44,22 +60,15 @@ class ModelManager:
             self.loaded[name] = self.load_model(alias_of)
             return self.loaded[name]
         model_id = spec["model"]
-        config = AutoConfig.from_pretrained(
-            model_id, trust_remote_code=bool(spec.get("trust_remote_code", False))
-        )
-        # Qwen3.8 is a multimodal checkpoint. Use its AutoProcessor and multimodal
-        # Auto class rather than the AutoModelForCausalLM path used by the old loader.
-        multimodal = bool(spec.get("multimodal", False)) or hasattr(config, "vision_config") or "qwen3_5" in getattr(config, "model_type", "")
-        processor = (
-            AutoProcessor.from_pretrained(model_id, trust_remote_code=bool(spec.get("trust_remote_code", False)))
-            if multimodal
-            else AutoTokenizer.from_pretrained(model_id, clean_up_tokenization_spaces=False,
-                                               trust_remote_code=bool(spec.get("trust_remote_code", False)))
-        )
+        trust_remote_code = bool(spec.get("trust_remote_code", False))
+        config = AutoConfig.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+        # spec["multimodal"] may force True/False; None (or absent) means detect from the config.
+        forced = spec.get("multimodal")
+        multimodal = bool(forced) if forced is not None else _is_multimodal(config)
 
         quantization = spec.get("quantization", "4bit")
         kwargs: dict[str, Any] = {"device_map": spec.get("device_map", "auto"),
-                                  "trust_remote_code": bool(spec.get("trust_remote_code", False))}
+                                  "trust_remote_code": trust_remote_code}
         if quantization == "4bit":
             kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
@@ -72,11 +81,29 @@ class ModelManager:
         elif quantization != "none":
             raise ValueError(f"Unsupported quantization {quantization!r} for model {name!r}")
 
+        model = None
         if multimodal:
-            from transformers import AutoModelForMultimodalLM
-            model = AutoModelForMultimodalLM.from_pretrained(model_id, **kwargs)
-        else:
+            try:
+                from transformers import AutoModelForMultimodalLM
+                model = AutoModelForMultimodalLM.from_pretrained(model_id, **kwargs)
+            except (ImportError, ValueError) as exc:
+                # ValueError: this architecture is not registered as multimodal.
+                if forced:
+                    raise
+                logger.warning("Role %r: multimodal loading of %s failed (%s); "
+                               "falling back to the text-only loader.", name, model_id, exc)
+                multimodal = False
+        if model is None:
             model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
+
+        processor = (
+            AutoProcessor.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+            if multimodal
+            else AutoTokenizer.from_pretrained(model_id, clean_up_tokenization_spaces=False,
+                                               trust_remote_code=trust_remote_code)
+        )
+        logger.info("Role %r: loaded %s as %s (model_type=%s)", name, model_id,
+                    "multimodal" if multimodal else "text-only", getattr(config, "model_type", "?"))
 
         adapter = spec.get("adapter")
         if adapter:
@@ -105,6 +132,12 @@ class ModelManager:
         template_kwargs = {"add_generation_prompt": True, "return_tensors": "pt"}
         if loaded.multimodal:
             template_kwargs["return_dict"] = True
+            # Multimodal chat templates expect content as a list of typed parts.
+            messages = [
+                {**message, "content": [{"type": "text", "text": message["content"]}]}
+                if isinstance(message.get("content"), str) else message
+                for message in messages
+            ]
         try:
             inputs = processor.apply_chat_template(
                 messages, enable_thinking=enable_thinking, **template_kwargs

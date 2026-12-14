@@ -50,7 +50,7 @@ def default_database_path() -> str:
 
 def default_model_specs() -> dict[str, dict[str, Any]]:
     """Role configuration; environment variables allow replacing or extending models."""
-    orchestrator = os.environ.get("COMBUSTION_ORCHESTRATOR_MODEL", "models/Qwen3.8-27B") #reset to Qwen3.8-27B when available
+    orchestrator = os.environ.get("COMBUSTION_ORCHESTRATOR_MODEL", "models/Qwen3.5-4B") #reset to Qwen3.8-27B when available
     extractor = os.environ.get("COMBUSTION_EXTRACTOR_MODEL", "models/Qwen3-8B")
     adapter = os.environ.get("COMBUSTION_EXTRACTOR_ADAPTER")
     if not adapter:
@@ -74,8 +74,8 @@ def default_model_specs() -> dict[str, dict[str, Any]]:
         if saved_prompt.is_file():
             extractor_system_prompt = str(saved_prompt)
     specs: dict[str, dict[str, Any]] = {
-        "orchestrator": {"model": orchestrator, "multimodal": "Qwen3.8" in orchestrator, # multimodal should maybe be set explicitly
-                         "quantization": "4bit", "compute_dtype": "bfloat16"},
+        # "multimodal" is detected from the model config; add "multimodal": True/False to force it.
+        "orchestrator": {"model": orchestrator, "quantization": "4bit", "compute_dtype": "bfloat16"},
         "parameter_extractor": {"model": extractor, "adapter": adapter,
                                 "system_prompt_path": extractor_system_prompt,
                                 "quantization": "4bit", "compute_dtype": "bfloat16"},
@@ -101,8 +101,7 @@ class Agent:
         self.max_tool_steps = max_tool_steps
         specs = model_specs or default_model_specs()
         if model_name:
-            specs = {**specs, "orchestrator": {**specs.get("orchestrator", {}), "model": model_name,
-                                                "multimodal": "qwen3.8" in model_name.lower()}}
+            specs = {**specs, "orchestrator": {**specs.get("orchestrator", {}), "model": model_name}}
         # Eager loading makes resource use and startup failures visible before a conversation begins.
         self.model_manager = ModelManager(specs)
         self.project_manager = ProjectManager(project_path)
