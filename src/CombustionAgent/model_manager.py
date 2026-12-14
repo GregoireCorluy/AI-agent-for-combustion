@@ -129,7 +129,9 @@ class ModelManager:
         loaded = self.loaded.get(role) or self.load_model(role)
         processor, model = loaded.processor, loaded.model
         tokenizer = getattr(processor, "tokenizer", processor)
-        template_kwargs = {"add_generation_prompt": True, "return_tensors": "pt"}
+        # tokenize=True is required: processors (multimodal) default to tokenize=False and
+        # would return the formatted prompt as a plain string instead of tensors.
+        template_kwargs = {"add_generation_prompt": True, "tokenize": True, "return_tensors": "pt"}
         if loaded.multimodal:
             template_kwargs["return_dict"] = True
             # Multimodal chat templates expect content as a list of typed parts.
@@ -144,6 +146,9 @@ class ModelManager:
             )
         except TypeError:
             inputs = processor.apply_chat_template(messages, **template_kwargs)
+        if isinstance(inputs, str):
+            raise TypeError(f"Chat template for role {role!r} returned text instead of token ids; "
+                            f"processor type: {type(processor).__name__}")
         if isinstance(inputs, torch.Tensor):
             inputs = {"input_ids": inputs}
         if hasattr(inputs, "to"):
