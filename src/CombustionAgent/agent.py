@@ -146,18 +146,60 @@ class Agent:
                 self._save_state(state)
             self.model_manager.unload_model()
 
+    def _normalize_decision(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Repair common format slips of small orchestrator models before validation.
+
+        e.g. {"action": "Ask_question_to_user", "question": "..."} becomes
+        {"action": "tool_call", "tool": "Ask_question_to_user", "arguments": {"question": "..."}}.
+        """
+        data = dict(data)
+        tool_names = {tool["name"] for tool in self.registry.descriptions()}
+        action = data.get("action")
+        if action in tool_names:
+            # Tool name placed in "action"; arguments may be nested or at the top level.
+            extra = {key: value for key, value in data.items()
+                     if key not in {"action", "tool", "arguments", "response"}}
+            data = {"action": "tool_call", "tool": action,
+                    "arguments": data.get("arguments") or extra}
+        elif action is None:
+            if data.get("tool") in tool_names:
+                data["action"] = "tool_call"
+            elif "response" in data:
+                data["action"] = "final"
+        if data.get("action") == "tool_call" and not data.get("tool") and data.get("name") in tool_names:
+            data["tool"] = data.pop("name")
+        if data.get("action") != action:
+            logger.info("Normalized orchestrator decision: action %r -> %r (tool %r)",
+                        action, data.get("action"), data.get("tool"))
+        return data
+
     def _run_turn(self, state: AgentState) -> None:
         last_failed_call: tuple[str, str] | None = None
         consecutive_identical_failures = 0
+        format_feedback: str | None = None
+        format_failures = 0
         for step in range(self.max_tool_steps):
             reply = self.model_manager.generate(
-                "orchestrator", self._orchestrator_messages(state),
+                "orchestrator", self._orchestrator_messages(state, format_feedback),
                 max_new_tokens=1800, do_sample=False, enable_thinking=True,
             )
+            format_feedback = None
             try:
-                decision = ToolCall.model_validate(_json_from_reply(reply))
+                decision = ToolCall.model_validate(self._normalize_decision(_json_from_reply(reply)))
             except Exception as exc:
-                logger.exception("Could not parse orchestrator response")
+                format_failures += 1
+                logger.warning("Could not parse orchestrator response (attempt %d): %s\nReply: %s",
+                               format_failures, exc, reply[:1000])
+                if format_failures < 3:
+                    # Show the model its mistake and let it try again within this turn.
+                    format_feedback = (
+                        f"Your previous reply was rejected: {' '.join(str(exc).split())[:500]}\n"
+                        "Reply again with exactly one JSON object, either "
+                        '{"action":"tool_call","tool":"<registered tool name>","arguments":{...}} or '
+                        '{"action":"final","response":"<message>"}. '
+                        'The value of "action" must be "tool_call" or "final", never a tool name.'
+                    )
+                    continue
                 self._show(f"I could not interpret my next action safely ({exc}). Please rephrase your request.")
                 state.status = "error"
                 self._save_state(state)
@@ -229,7 +271,8 @@ class Agent:
             state.conversation_history.append(ChatMessage(role="assistant", content=message))
             self._save_state(state)
 
-    def _orchestrator_messages(self, state: AgentState) -> list[dict[str, str]]:
+    def _orchestrator_messages(self, state: AgentState,
+                               format_feedback: str | None = None) -> list[dict[str, str]]:
         system = ORCHESTRATOR_SYSTEM_PROMPT + "\nAVAILABLE TOOLS:\n" + json.dumps(
             self.registry.descriptions(), ensure_ascii=False, indent=2
         ) + "\nCURRENT STATE (authoritative):\n" + json.dumps(
@@ -240,6 +283,8 @@ class Agent:
         for message in state.conversation_history[-8:]:
             messages.append({"role": message.role, "content": message.content})
         messages.append({"role": "user", "content": "Choose the next tool or final response for the current task."})
+        if format_feedback:
+            messages[-1]["content"] += "\n" + format_feedback
         return messages
 
     def _load_state(self, project_id: str, new_project: bool) -> AgentState:
