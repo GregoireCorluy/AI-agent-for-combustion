@@ -107,6 +107,7 @@ class ModelManager:
 
         adapter = spec.get("adapter")
         if adapter:
+            print(f"Role {name}: loading PEFT adapter {adapter} for model {model_id}")
             model = PeftModel.from_pretrained(model, adapter) # combination of base model and adapter
         model.eval()
         if hasattr(processor, "pad_token") and processor.pad_token is None:
