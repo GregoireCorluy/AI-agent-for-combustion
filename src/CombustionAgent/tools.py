@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import re
 from dataclasses import dataclass
@@ -10,8 +11,11 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 from jsonschema import Draft202012Validator
+from rich.panel import Panel
+from rich.text import Text
 
 from .agent_tool import AgentToolMechReduction
+from .console import console
 from .model_manager import ModelManager
 from .parameter_validation import ParameterValidator
 from .parameters import InputParameters
@@ -108,6 +112,35 @@ def _json_from_reply(reply: str) -> dict[str, Any]:
         if isinstance(value, dict):
             return value
     raise ValueError("Model response did not contain a valid JSON object")
+
+
+def debug_enabled() -> bool:
+    """Debug printing is on when COMBUSTION_DEBUG is set to 1/true/yes (or via main.py --debug)."""
+    return os.environ.get("COMBUSTION_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _debug_panel(title: str, body: str, style: str) -> None:
+    if debug_enabled():
+        # Text() prints the content literally, so brackets in prompts are not read as rich markup.
+        console.print(Panel(Text(body), title=title, border_style=style, title_align="left"))
+
+
+def _debug_llm_input(role: str, messages: list[dict[str, str]]) -> None:
+    body = "\n\n".join(f"--- {m['role'].upper()} ---\n{m['content']}" for m in messages)
+    _debug_panel(f"DEBUG {role}: input", body, "yellow")
+
+
+def _debug_llm_reply(role: str, reply: str) -> None:
+    # Printed before JSON parsing, so it is visible even when parsing fails.
+    _debug_panel(f"DEBUG {role}: raw reply", reply, "magenta")
+
+
+def _debug_llm_result(role: str, result: dict[str, Any]) -> None:
+    summary = {key: result.get(key) for key in (
+        "input_parameters", "validation_messages", "validation_errors",
+        "missing_required_fields", "status")}
+    _debug_panel(f"DEBUG {role}: after merge + validation",
+                 json.dumps(summary, ensure_ascii=False, indent=2), "green")
 
 
 def _json_safe(value: Any) -> Any:
@@ -256,13 +289,17 @@ class CombustionTools:
                       "\nRECENT CONVERSATION (for interpreting short answers to clarification questions):\n" +
                       json.dumps([m.model_dump() for m in state.conversation_history[-6:]], ensure_ascii=False) +
                       "\nLATEST MESSAGE:\n" + state.user_message)
-        reply = self.models.generate("parameter_extractor", [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt}], max_new_tokens=5000, do_sample=False)
+        messages = [{"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt}]
+        _debug_llm_input("parameter_extractor", messages)
+        reply = self.models.generate("parameter_extractor", messages,
+                                     max_new_tokens=5000, do_sample=False)
+        _debug_llm_reply("parameter_extractor", reply)
         data = _json_from_reply(reply)
         candidate = InputParameters.model_validate(data.get("input_parameters", data))
         merged = self._merge(state.input_parameters, candidate)
         result = self._validate_and_update(merged, state)
+        _debug_llm_result("parameter_extractor", result)
         result["extractor_reply"] = reply
         return result
 
@@ -273,12 +310,16 @@ class CombustionTools:
                   "with the complete InputParameters object as the input_parameters value.\n"
                   "CURRENT INPUT PARAMETERS:\n" + state.input_parameters.model_dump_json(indent=2) +
                   "\nINSTRUCTION:\n" + instruction)
-        reply = self.models.generate("parameter_editor", [
-            {"role": "system", "content": "You precisely edit structured combustion parameters."},
-            {"role": "user", "content": prompt}], max_new_tokens=5000, do_sample=False)
+        messages = [{"role": "system", "content": "You precisely edit structured combustion parameters."},
+                    {"role": "user", "content": prompt}]
+        _debug_llm_input("parameter_editor", messages)
+        reply = self.models.generate("parameter_editor", messages,
+                                     max_new_tokens=5000, do_sample=False)
+        _debug_llm_reply("parameter_editor", reply)
         data = _json_from_reply(reply)
         candidate = InputParameters.model_validate(data.get("input_parameters", data))
         result = self._validate_and_update(self._merge(state.input_parameters, candidate), state)
+        _debug_llm_result("parameter_editor", result)
         result["editor_reply"] = reply
         return result
 
