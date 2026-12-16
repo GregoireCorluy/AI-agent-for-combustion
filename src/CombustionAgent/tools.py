@@ -15,7 +15,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from .agent_tool import AgentToolMechReduction
-from .console import console
+from .console import console, logger
 from .model_manager import ModelManager
 from .parameter_validation import ParameterValidator
 from .parameters import InputParameters
@@ -294,6 +294,7 @@ class CombustionTools:
         spec = self.models.specs.get("parameter_extractor", {})
         prompt_path = spec.get("system_prompt_path")
         if prompt_path and Path(prompt_path).is_file():
+            logger.info(f"Role parameter_extractor: using system prompt from {prompt_path}")
             # Exactly the fine-tuning format (fine-tuning/src/data.py): the saved, prepared system
             # prompt and the raw case description as the only user content. Anything added here
             # (conversation, current state, instructions) is input the adapter never saw.
