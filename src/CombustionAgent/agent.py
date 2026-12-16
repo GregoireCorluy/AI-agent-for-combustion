@@ -32,8 +32,12 @@ state says it is ready and missing_required_fields is empty. The DRGEP tool alwa
 maximum ignition-delay error levels: 5%, 10%, and 20%. Once the tool returns results, recommend
 the best candidate using the measured metrics and explain the trade-off. With no selection
 criteria supplied, the tool's ranking rule favors lowest IDT error, then smaller species and
-reaction percentages. If the user's latest message corrects established values, use
-modify_input_parameters. Keep questions concise and ask only what is needed to continue.
+reaction percentages.
+Parameter tools: call retrieve_input_parameters only for the user's initial case description,
+or when the user describes an entirely different case. For every follow-up (answers to your
+questions, added details, corrections) call modify_input_parameters, and write its instruction
+so that it contains the user's information verbatim (e.g. "User answered: 10 to 20 bar").
+Keep questions concise and ask only what is needed to continue.
 If a tool returns an error with retryable=true, correct the call and retry once; if it fails
 again, ask the user for clarification or provide a final response instead of repeating it.
 
@@ -79,8 +83,10 @@ def default_model_specs() -> dict[str, dict[str, Any]]:
         "parameter_extractor": {"model": extractor, "adapter": adapter,
                                 "system_prompt_path": extractor_system_prompt,
                                 "quantization": "4bit", "compute_dtype": "bfloat16"},
-        # Parameter editing can use the extractor model until a separate editor is configured.
-        "parameter_editor": {"alias_of": "parameter_extractor"}, # problem with the prompt since it is then using the prompt of the extractor?
+        # The editor shares the extractor's loaded weights but runs with the QLoRA adapter
+        # disabled: the adapter was trained only to map a fresh description to parameters,
+        # not to apply edits. COMBUSTION_EDITOR_MODEL replaces this with a separate model.
+        "parameter_editor": {"alias_of": "parameter_extractor", "disable_adapter": True},
     }
     editor = os.environ.get("COMBUSTION_EDITOR_MODEL")
     if editor:

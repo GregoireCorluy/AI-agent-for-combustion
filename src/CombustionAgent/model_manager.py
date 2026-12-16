@@ -1,6 +1,7 @@
 """Load and serve role-specific local Hugging Face models."""
 from __future__ import annotations
 
+import contextlib
 import gc
 from dataclasses import dataclass
 from typing import Any
@@ -107,7 +108,7 @@ class ModelManager:
 
         adapter = spec.get("adapter")
         if adapter:
-            print(f"Role {name}: loading PEFT adapter {adapter} for model {model_id}")
+            logger.info(f"Role {name}: loading PEFT adapter {adapter} for model {model_id}")
             model = PeftModel.from_pretrained(model, adapter) # combination of base model and adapter
         model.eval()
         if hasattr(processor, "pad_token") and processor.pad_token is None:
@@ -157,7 +158,11 @@ class ModelManager:
         else:
             inputs = {key: value.to(model.device) if hasattr(value, "to") else value
                       for key, value in inputs.items()}
-        with torch.inference_mode():
+        # A role aliasing an adapter-wrapped model can run on the bare base weights
+        # (spec "disable_adapter": True) without loading a second copy of the model.
+        adapter_off = (bool(self.specs.get(role, {}).get("disable_adapter"))
+                       and isinstance(model, PeftModel))
+        with torch.inference_mode(), (model.disable_adapter() if adapter_off else contextlib.nullcontext()):
             output = model.generate(**inputs, max_new_tokens=max_new_tokens,
                                     do_sample=do_sample,
                                     pad_token_id=getattr(tokenizer, "pad_token_id", None),

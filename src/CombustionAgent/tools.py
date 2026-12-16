@@ -176,18 +176,24 @@ class CombustionTools:
     def register(self, registry: ToolRegistry) -> None:
         registry.register(RegisteredTool(
             name="retrieve_input_parameters",
-            description=("Extract combustion parameters from the user's latest message with the "
-                         "specialized extractor, merge explicitly supplied fields into current state, "
-                         "then run deterministic mechanism, unit, regime, fuel and species checks."),
+            description=("Use ONLY for the user's initial case description, or when the user describes an "
+                         "entirely new case. The fine-tuned extractor maps the latest user message to a "
+                         "full InputParameters set (it infers swept ranges and species from the application). "
+                         "Values already in the state are never overwritten; only empty fields are filled. "
+                         "Then runs deterministic mechanism, unit, regime, fuel and species checks."),
             parameters={"type": "object", "properties": {}, "additionalProperties": False},
             handler=self.retrieve_input_parameters,
         ))
         registry.register(RegisteredTool(
             name="modify_input_parameters",
-            description=("Use the parameter editing model to update the existing InputParameters "
-                         "from a user correction or a tool diagnostic. Run deterministic checks afterward."),
+            description=("Use for every follow-up once parameters exist: the user's answer to a "
+                         "clarification question, added details, or corrections, and repairs requested by a "
+                         "tool diagnostic. The editing model updates the existing InputParameters; "
+                         "deterministic checks run afterward."),
             parameters={"type": "object", "properties": {
-                "instruction": {"type": "string", "description": "What to change or repair."}},
+                "instruction": {"type": "string",
+                                "description": ("What to change, including the user's information verbatim, "
+                                                "e.g. 'User answered: pressure 10 to 20 bar'.")}},
                 "required": ["instruction"], "additionalProperties": False},
             handler=self.modify_input_parameters,
         ))
@@ -210,11 +216,30 @@ class CombustionTools:
 
     @staticmethod
     def _merge(current: InputParameters, candidate: InputParameters) -> InputParameters:
+        """Apply every non-null candidate value (used for explicit edits)."""
         data = current.model_dump()
         for field, value in candidate.model_dump().items():
             if value is not None:
                 data[field] = value
         return InputParameters.model_validate(data)
+
+    @staticmethod
+    def _fill_missing(current: InputParameters, candidate: InputParameters) -> tuple[InputParameters, list[str]]:
+        """Fill only fields that are still empty; return the fields the candidate wanted to change.
+
+        The extractor infers a complete setup, so on a repeated call its guesses must not
+        silently replace values established earlier in the conversation.
+        """
+        data = current.model_dump()
+        kept: list[str] = []
+        for field, value in candidate.model_dump().items():
+            if value is None:
+                continue
+            if data[field] is None:
+                data[field] = value
+            elif data[field] != value:
+                kept.append(field)
+        return InputParameters.model_validate(data), kept
 
     def _validate_and_update(self, candidate: InputParameters, state: AgentState) -> dict[str, Any]:
         normalized, messages = self.validator.validate(candidate)
@@ -266,55 +291,63 @@ class CombustionTools:
         return errors
 
     def retrieve_input_parameters(self, arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:
-        schema = InputParameters.model_json_schema()
         spec = self.models.specs.get("parameter_extractor", {})
         prompt_path = spec.get("system_prompt_path")
         if prompt_path and Path(prompt_path).is_file():
+            # Exactly the fine-tuning format (fine-tuning/src/data.py): the saved, prepared system
+            # prompt and the raw case description as the only user content. Anything added here
+            # (conversation, current state, instructions) is input the adapter never saw.
             system_prompt = Path(prompt_path).read_text(encoding="utf-8").rstrip()
-            prompt = ("Extract parameters from the latest user message. Use recent conversation only "
-                      "to interpret a short answer to a clarification question. Return the trained "
-                      "JSON format and do not change established values unless the user explicitly "
-                      "corrects them.\nRECENT CONVERSATION:\n" +
-                      json.dumps([m.model_dump() for m in state.conversation_history[-6:]], ensure_ascii=False) +
-                      "\nCURRENT PARAMETERS (preserve fields not addressed by the latest message):\n" +
-                      state.input_parameters.model_dump_json(indent=2) +
-                      "\nLATEST MESSAGE:\n" + state.user_message)
+            prompt = state.user_message
         else:
+            # No trained adapter: the base model needs the schema and explicit instructions.
             system_prompt = "You extract structured combustion simulation inputs."
-            prompt = ("Extract only information explicitly present in the latest user message. "
+            prompt = ("Extract only information explicitly present in the user's description. "
                       "Return exactly a JSON object with the single top-level key input_parameters. "
                       "Its value must follow this schema; use null for absent values. Do not infer "
                       "values or change units. If multiple fuel species are stated without fractions, "
-                      "equal fractions may be used.\nSCHEMA:\n" + json.dumps(schema) +
-                      "\nRECENT CONVERSATION (for interpreting short answers to clarification questions):\n" +
-                      json.dumps([m.model_dump() for m in state.conversation_history[-6:]], ensure_ascii=False) +
-                      "\nLATEST MESSAGE:\n" + state.user_message)
+                      "equal fractions may be used.\nSCHEMA:\n" + json.dumps(InputParameters.model_json_schema()) +
+                      "\nDESCRIPTION:\n" + state.user_message)
         messages = [{"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt}]
         _debug_llm_input("parameter_extractor", messages)
+        # Fine-tuning evaluation uses 512 new tokens; the completion is one compact JSON object.
         reply = self.models.generate("parameter_extractor", messages,
-                                     max_new_tokens=5000, do_sample=False)
+                                     max_new_tokens=1024, do_sample=False)
         _debug_llm_reply("parameter_extractor", reply)
         data = _json_from_reply(reply)
         candidate = InputParameters.model_validate(data.get("input_parameters", data))
-        merged = self._merge(state.input_parameters, candidate)
+        merged, kept = self._fill_missing(state.input_parameters, candidate)
         result = self._validate_and_update(merged, state)
+        if kept:
+            result["kept_existing_values"] = kept
+            result["note"] = ("The extractor proposed different values for fields that were already set; "
+                              "the existing values were kept. Use modify_input_parameters if the user "
+                              "wants to change them.")
         _debug_llm_result("parameter_extractor", result)
         result["extractor_reply"] = reply
         return result
 
     def modify_input_parameters(self, arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:
         instruction = arguments["instruction"]
-        prompt = ("Update the provided InputParameters only where the instruction calls for a change. "
-                  "Preserve all other fields. Do not invent missing values. Return one JSON object "
-                  "with the complete InputParameters object as the input_parameters value.\n"
-                  "CURRENT INPUT PARAMETERS:\n" + state.input_parameters.model_dump_json(indent=2) +
+        # Field descriptions only (no JSON-schema boilerplate), so the base model knows each field's meaning.
+        fields = {name: field.description for name, field in InputParameters.model_fields.items()}
+        # The last assistant question and user answer, so short answers like "10 bar" can be interpreted.
+        recent = [m.model_dump() for m in state.conversation_history[-4:]]
+        prompt = ("Update the CURRENT INPUT PARAMETERS only where the INSTRUCTION or the user's latest "
+                  "message calls for a change. Copy every other field unchanged. Do not invent missing "
+                  "values and do not convert units. Fuel is a list of {\"species\", \"fraction\"} with "
+                  "mole fractions summing to 1. Return exactly one JSON object whose only top-level key is "
+                  "input_parameters, containing the complete updated InputParameters object.\n"
+                  "FIELDS:\n" + json.dumps(fields, ensure_ascii=False, indent=2) +
+                  "\nCURRENT INPUT PARAMETERS:\n" + state.input_parameters.model_dump_json(indent=2) +
+                  "\nRECENT CONVERSATION:\n" + json.dumps(recent, ensure_ascii=False, indent=2) +
                   "\nINSTRUCTION:\n" + instruction)
         messages = [{"role": "system", "content": "You precisely edit structured combustion parameters."},
                     {"role": "user", "content": prompt}]
         _debug_llm_input("parameter_editor", messages)
         reply = self.models.generate("parameter_editor", messages,
-                                     max_new_tokens=5000, do_sample=False)
+                                     max_new_tokens=2048, do_sample=False)
         _debug_llm_reply("parameter_editor", reply)
         data = _json_from_reply(reply)
         candidate = InputParameters.model_validate(data.get("input_parameters", data))

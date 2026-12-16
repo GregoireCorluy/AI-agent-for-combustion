@@ -45,6 +45,9 @@ class AgentState(BaseModel):
                 summary["retryable"] = bool(result["retryable"])
         elif event.tool in {"retrieve_input_parameters", "modify_input_parameters"}:
             summary["outcome"] = "parameters updated; see input_parameters and validation fields above"
+            if result.get("kept_existing_values"):
+                summary["kept_existing_values"] = result["kept_existing_values"]
+                summary["note"] = result.get("note")
         elif event.tool == "Run_DRGEP":
             summary["outcome"] = "completed; see reduction_results above"
         elif event.tool == "Ask_question_to_user":
