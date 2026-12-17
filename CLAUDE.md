@@ -29,7 +29,7 @@ CombustionAgent: a conversational LLM agent that turns a natural-language descri
 
 ## pymars (`src/pymars/`)
 
-Vendored and modified copy of pyMARS (DRG, DRGEP, PFA, sampling, sensitivity analysis). The agent calls `pymars.pymars.parse_inputs` and `pymars.drgep.run_drgep` directly; `drgep.retrieve_next_ID` provides run IDs. `pymars_v0.py` and `test.py` are old/experimental.
+Vendored and modified copy of pyMARS (DRG, DRGEP, PFA, sampling, sensitivity analysis). The agent calls `pymars.pymars.parse_inputs` and `pymars.drgep.run_drgep_multi` directly (one sampling + one memoized set of reduced-candidate simulations shared by all error limits; `run_drgep` is the single-limit wrapper); `drgep.retrieve_next_ID` provides run IDs. `pymars_v0.py` and `test.py` are old/experimental.
 
 ## Fine-tuning (`fine-tuning/`)
 

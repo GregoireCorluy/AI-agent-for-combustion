@@ -387,12 +387,39 @@ def reduce_drgep(model_file, species_safe, threshold, importance_coeffs, ignitio
         )
 
 
-def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_conditions, 
+def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_conditions,
               error_limit, species_targets, species_safe, phase_name='',
               threshold_upper=None, num_threads=1, path='', id = ''
               ):
-    """Main function for running DRGEP reduction.
-    
+    """Main function for running DRGEP reduction with a single error limit.
+
+    Thin wrapper around :func:`run_drgep_multi`; see it for the parameters.
+
+    Returns
+    -------
+    ReducedModel
+        Return reduced model and associated metadata
+    """
+    results = run_drgep_multi(
+        model_file, ignition_conditions, psr_conditions, plflame_conditions,
+        [error_limit], species_targets, species_safe, phase_name=phase_name,
+        threshold_upper=threshold_upper, num_threads=num_threads, path=path, id=id,
+    )
+    return results[error_limit]
+
+
+def run_drgep_multi(model_file, ignition_conditions, psr_conditions, plflame_conditions,
+                    error_limits, species_targets, species_safe, phase_name='',
+                    threshold_upper=None, num_threads=1, path='', id=''
+                    ):
+    """Run DRGEP reduction for several error limits while sharing the expensive work.
+
+    The detailed-model sampling, the DRGEP adjacency matrices and the importance
+    coefficients are computed once. Every reduced candidate (identified by the set
+    of removed species) is simulated at most once and its errors are reused by all
+    error limits, so the threshold searches of larger limits only simulate the
+    candidates that smaller limits did not reach.
+
     Parameters
     ----------
     model_file : str
@@ -403,14 +430,14 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
         List of PSR simulation conditions.
     flame_conditions : list of InputLaminarFlame
         List of laminar flame simulation conditions.
-    error_limit : float
-        Maximum allowable error level for reduced model
+    error_limits : list of float
+        Maximum allowable error levels; one reduced model is produced for each.
     species_targets : list of str
         List of target species names
     species_safe : list of str
         List of species names to always be retained
     phase_name : str, optional
-        Optional name for phase to load from CTI file (e.g., 'gas'). 
+        Optional name for phase to load from CTI file (e.g., 'gas').
     threshold_upper : float, optional
         Upper threshold (epsilon^*) to identify limbo species for sensitivity analysis
     num_threads : int, optional
@@ -423,12 +450,13 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
 
     Returns
     -------
-    ReducedModel
-        Return reduced model and associated metadata
-    
+    dict of float to ReducedModel
+        Reduced model and associated metadata for each error limit
+
     """
     solution = ct.Solution(model_file, phase_name)
     assert species_targets, 'Need to specify at least one target species.'
+    assert error_limits, 'Need to specify at least one error limit.'
 
     nbr_species_start = solution.n_species
     nbr_reactions_start = solution.n_reactions
@@ -436,7 +464,6 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
     # first, sample thermochemical data and generate metrics for measuring error
     # (e.g, ignition delays). Also produce adjacency matrices for graphs, which
     # will be used to produce graphs for any threshold value.
-    
     (sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame,
      sampled_data, valid_ignition_conditions) = sample(
         model_file, ignition_conditions, psr_conditions, plflame_conditions, phase_name=phase_name, num_threads=num_threads, path=path
@@ -444,39 +471,76 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
     # Keep downstream sensitivity analysis aligned with the detailed-model baseline.
     ignition_conditions[:] = valid_ignition_conditions
 
-    
-
-    
     matrices = []
     for state in sampled_data:
         matrices.append(create_drgep_matrix((state[0], state[1], state[2:]), solution))
 
-    # For DRGEP, find the overall interaction coefficients for all species 
+    # For DRGEP, find the overall interaction coefficients for all species
     # using the maximum over all the sampled states
     importance_coeffs = get_importance_coeffs(
         solution.species_names, species_targets, matrices
         )
 
-    # begin reduction iterations
-    logging.info('Beginning DRGEP reduction loop')
+    detailed = ReducedModel(model=solution, filename=model_file, error_idt=0.0,
+                            error_psr=0.0, error_plflame=0.0)
+    # Candidates evaluated so far, keyed by the species they remove. Shared by
+    # all error limits: a candidate's error does not depend on the limit.
+    evaluated = {(): detailed}
+
+    def evaluate(threshold):
+        removed = tuple(sorted(
+            sp for sp in solution.species_names
+            if importance_coeffs[sp] < threshold and sp not in species_safe
+        ))
+        if removed not in evaluated:
+            evaluated[removed] = reduce_drgep(
+                model_file, species_safe, threshold, importance_coeffs,
+                ignition_conditions, psr_conditions, plflame_conditions,
+                sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame,
+                phase_name=phase_name, previous_model=None, num_threads=num_threads,
+                path=path, id=id,
+            )
+        else:
+            logging.debug('Reusing evaluated candidate at threshold %.2e', threshold)
+        return evaluated[removed]
+
+    results = {}
+    for error_limit in error_limits:
+        best = _search_threshold(evaluate, detailed, error_limit)
+        results[error_limit] = _finalize_reduction(
+            best, model_file, error_limit, importance_coeffs, species_safe,
+            threshold_upper, nbr_species_start, nbr_reactions_start, id,
+        )
+
+    logging.info(
+        'DRGEP: %d distinct reduced candidates simulated for %d error limit(s).',
+        len(evaluated) - 1, len(error_limits),
+    )
+
+    # remove autoignition data at the end of the mechanism reduction
+    for leftover in ('temp/ignition_data.dat', 'temp/ignition_output.txt'):
+        if os.path.exists(leftover):
+            os.remove(leftover)
+
+    return results
+
+
+def _search_threshold(evaluate, detailed, error_limit):
+    """Increase the DRGEP threshold until the error limit is exceeded.
+
+    Returns the last candidate that satisfies every configured error limit.
+    """
+    logging.info(f'Beginning DRGEP reduction loop (error limit {error_limit}%)')
     logging.info(45 * '-')
     logging.info('Threshold | Number of species | Max error idt (%) | Max error psr (%) | Max error lbv (%)' )
 
-    # Keep the last candidate that satisfies every configured error limit.
-    best = ReducedModel(model=solution, filename=model_file, error_idt=0.0,
-                        error_psr=0.0, error_plflame=0.0)
+    best = detailed
     accepted_any = False
     threshold = 0.01
     threshold_increment = 0.01
 
     while threshold <= 1.0:
-        candidate = reduce_drgep(
-            model_file, species_safe, threshold, importance_coeffs,
-            ignition_conditions, psr_conditions, plflame_conditions,
-            sampled_metrics_idt, sampled_metrics_psr, sampled_metrics_plflame,
-            phase_name=phase_name, previous_model=best, num_threads=num_threads,
-            path=path, id=id, error_limit=error_limit
-        )
+        candidate = evaluate(threshold)
         over_limit = (
             candidate.error_idt > error_limit
             or candidate.error_psr > error_limit
@@ -504,18 +568,21 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
         accepted_any = True
         threshold += threshold_increment
 
+    return best
+
+
+def _finalize_reduction(best, model_file, error_limit, importance_coeffs, species_safe,
+                        threshold_upper, nbr_species_start, nbr_reactions_start, id):
+    """Write the reduced model and its metrics for one error limit."""
     final_file = reduced_model_path(model_file, error_limit, best.model.n_species, id=id)
     best.model.write_yaml(final_file)
-    reduced_model = best._replace(filename=final_file)
+    # Fresh list: candidates are shared between error limits.
+    reduced_model = best._replace(filename=final_file, limbo_species=[])
 
     if threshold_upper:
         for sp in reduced_model.model.species_names:
             if importance_coeffs[sp] < threshold_upper and (sp not in species_safe):
                 reduced_model.limbo_species.append(sp)
-
-    # remove autoigintion data at the end of the mechanism reduction
-    os.remove('temp/ignition_data.dat')
-    os.remove('temp/ignition_output.txt')
 
     logging.info(45 * '-')
     logging.info('DRGEP reduction complete.')
@@ -525,7 +592,6 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
     logging.info(f'Maximum error idt: {reduced_model.error_idt:.2f}%')
     logging.info(f'Maximum error psr: {reduced_model.error_psr:.2f}%')
     logging.info(f'Maximum error lbv: {reduced_model.error_plflame:.2f}%')
-
 
     logging.info('Final reduced model saved as ' + reduced_model.filename)
 
@@ -540,11 +606,11 @@ def run_drgep(model_file, ignition_conditions, psr_conditions, plflame_condition
 
     today = date.today().strftime("%Y-%m-%d")
 
-    
     with open("outputs/reduced_mechanisms/metrics/" + today + f"-{id}-" + model_file.removeprefix("data/detailed_mechanisms/").removesuffix(".yaml") + f"-error{error_limit}-metrics.pkl", "wb") as f:
                     pickle.dump(metrics_pickle, f)
-    
+
     return reduced_model
+
 
 def retrieve_next_ID():
 

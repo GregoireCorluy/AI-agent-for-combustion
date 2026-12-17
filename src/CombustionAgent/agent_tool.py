@@ -153,7 +153,10 @@ class AgentToolMechReduction():
         ID = retrieve_next_ID()
 
         list_mechanisms = []
+        error_limits = []
 
+        # The data dicts only differ by their error limit: write one meta file per
+        # limit, then run a single DRGEP reduction that shares the simulations.
         for data in self.data_list:
             inputs = pymars.parse_inputs(data)
             self.model_file = inputs.model
@@ -178,12 +181,14 @@ class AgentToolMechReduction():
 
             name_mechanism = today + f"-{ID}-" + input_parameters.mechanism + f"-error{self.error_limit}"
             list_mechanisms.append(name_mechanism)
+            error_limits.append(self.error_limit)
 
             with open(path + name_mechanism + "-meta.pkl", "wb") as f:
                 pickle.dump(data_pickle, f)
-        
-            drgep.run_drgep(self.model_file, self.ignition_conditions, self.psr_conditions, self.flame_conditions, 
-                            self.error_limit, self.target_species, self.safe_species, threshold_upper=None, num_threads=self.num_threads, path='temp/', id = ID)
+
+        drgep.run_drgep_multi(self.model_file, self.ignition_conditions, self.psr_conditions, self.flame_conditions,
+                              error_limits, self.target_species, self.safe_species, threshold_upper=None,
+                              num_threads=self.num_threads, path='temp/', id=ID)
 
         return list_mechanisms
 
