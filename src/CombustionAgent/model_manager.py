@@ -174,6 +174,13 @@ class ModelManager:
             raw = raw.rsplit("</think>", 1)[1]
             return tokenizer.decode(tokenizer.encode(raw, add_special_tokens=False),
                                      skip_special_tokens=True).strip()
+        if enable_thinking and new_ids.shape[-1] >= max_new_tokens:
+            # Stopped by the token limit before </think>: this is unfinished reasoning, not an
+            # answer. Returning it would let callers parse JSON quoted inside the reasoning
+            # (e.g. an earlier tool call recalled by the model) as if it were the decision.
+            logger.warning("Role %r: reply hit max_new_tokens=%d while still thinking; "
+                           "the unfinished reasoning was discarded.", role, max_new_tokens)
+            return ""
         return tokenizer.decode(new_ids, skip_special_tokens=True).strip()
 
     def unload_model(self, name: str | None = None) -> None:

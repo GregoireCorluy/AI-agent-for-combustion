@@ -101,15 +101,29 @@ def _json_from_reply(reply: str) -> dict[str, Any]:
     cleaned = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE) # strip code fences
     decoder = json.JSONDecoder()
-    for start, char in enumerate(cleaned):
-        if char != "{": # move till it detects the first opening brace of a JSON object
+    first: dict[str, Any] | None = None
+    decision: dict[str, Any] | None = None
+    start = 0
+    while start < len(cleaned):
+        if cleaned[start] != "{": # move till it detects the next opening brace of a JSON object
+            start += 1
             continue
         try:
-            value, _ = decoder.raw_decode(cleaned[start:])
+            value, length = decoder.raw_decode(cleaned[start:])
         except json.JSONDecodeError:
+            start += 1
             continue
         if isinstance(value, dict):
-            return value
+            # Keep the last object with an "action": if reasoning text leaks into the reply, earlier
+            # tool calls quoted in it come first and the actual decision comes last.
+            if "action" in value:
+                decision = value
+            first = first or value
+        start += length
+    if decision is not None:
+        return decision
+    if first is not None:
+        return first
     raise ValueError("Model response did not contain a valid JSON object")
 
 

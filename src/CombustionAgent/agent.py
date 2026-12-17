@@ -18,6 +18,7 @@ from .tools import (
     ToolArgumentError,
     ToolCall,
     ToolRegistry,
+    _debug_llm_reply,
     _json_from_reply,
 )
 
@@ -50,6 +51,10 @@ Return exactly one JSON object in one of these forms:
 {"action":"tool_call","tool":"registered_tool_name","arguments":{...}}
 {"action":"final","response":"user-facing message"}
 """
+
+# Token budget of one orchestrator step, thinking included. Too small and the model is cut off
+# while still reasoning (the step is then retried without thinking).
+ORCHESTRATOR_MAX_NEW_TOKENS = int(os.environ.get("COMBUSTION_ORCHESTRATOR_MAX_TOKENS", "4096"))
 
 DEFAULT_DATABASE_PATH = "data/database/mechanisms.json"
 
@@ -233,18 +238,29 @@ class Agent:
         consecutive_identical_failures = 0
         format_feedback: str | None = None
         format_failures = 0
+        use_thinking = True
         for step in range(self.max_tool_steps):
             reply = self.model_manager.generate(
                 "orchestrator", self._orchestrator_messages(state, format_feedback),
-                max_new_tokens=1800, do_sample=False, enable_thinking=True,
+                max_new_tokens=ORCHESTRATOR_MAX_NEW_TOKENS, do_sample=False, enable_thinking=use_thinking,
             )
+            _debug_llm_reply("orchestrator", reply or "(empty: reasoning cut off by the token limit)")
             format_feedback = None
             try:
                 decision = ToolCall.model_validate(self._normalize_decision(_json_from_reply(reply)))
+                use_thinking = True
             except Exception as exc:
                 format_failures += 1
                 logger.warning("Could not parse orchestrator response (attempt %d): %s\nReply: %s",
                                format_failures, exc, reply[:1000])
+                if format_failures < 3 and not reply:
+                    # Reasoning ran out of tokens before any answer: retry this step without thinking.
+                    use_thinking = False
+                    format_feedback = (
+                        "Your previous reply was cut off before you answered. Reply now with only the "
+                        "JSON object for the next action, based on the CURRENT STATE."
+                    )
+                    continue
                 if format_failures < 3:
                     # Show the model its mistake and let it try again within this turn.
                     format_feedback = (
