@@ -16,6 +16,7 @@ from rich.text import Text
 
 from .agent_tool import AgentToolMechReduction
 from .console import console, logger
+from .mechanism_tools import MechanismInspector, MechanismNotFoundError
 from .model_manager import ModelManager
 from .parameter_validation import ParameterValidator
 from .parameters import InputParameters
@@ -172,6 +173,7 @@ class CombustionTools:
         self.models = models
         self.database_path = database_path
         self.validator = ParameterValidator(database_path)
+        self.inspector = MechanismInspector()
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(RegisteredTool(
@@ -213,6 +215,63 @@ class CombustionTools:
                 "additionalProperties": False},
             handler=self.ask_question_to_user,
         ))
+
+        mechanism_name = {"type": "string", "description": (
+            "A detailed mechanism name (e.g. 'gri30'), a reduced mechanism name as listed in "
+            "reduction_results (e.g. '2026-12-17-ID001-gri30-error10'), or 'recommended'.")}
+        registry.register(RegisteredTool(
+            name="inspect_mechanism",
+            description=("Read-only. Report the number of species and reactions of a detailed or reduced "
+                         "mechanism. The full species and reaction lists are shown to the user directly."),
+            parameters={"type": "object", "properties": {"mechanism": mechanism_name},
+                        "required": ["mechanism"], "additionalProperties": False},
+            handler=self.inspect_mechanism,
+        ))
+        registry.register(RegisteredTool(
+            name="check_species_in_mechanism",
+            description=("Read-only. Check whether species are present in a mechanism and in how many "
+                         "reactions each takes part. Common names (e.g. 'formaldehyde') are accepted."),
+            parameters={"type": "object", "properties": {
+                "mechanism": mechanism_name,
+                "species": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20}},
+                "required": ["mechanism", "species"], "additionalProperties": False},
+            handler=self.check_species_in_mechanism,
+        ))
+        registry.register(RegisteredTool(
+            name="compare_mechanisms",
+            description=("Read-only. Compare a mechanism with a reference: species and reaction counts of "
+                         "both, and the removed species and reactions. If reference is omitted, a reduced "
+                         "mechanism is compared with the detailed mechanism it was reduced from. The full "
+                         "lists are shown to the user directly."),
+            parameters={"type": "object", "properties": {
+                "mechanism": mechanism_name,
+                "reference": {**mechanism_name, "description": "Optional reference mechanism; "
+                              "defaults to the parent detailed mechanism. " + mechanism_name["description"]}},
+                "required": ["mechanism"], "additionalProperties": False},
+            handler=self.compare_mechanisms,
+        ))
+
+    # Mechanism inspection: an unknown name is an argument problem the orchestrator can fix.
+    def _inspect(self, method, *args, state: AgentState) -> dict[str, Any]:
+        try:
+            return method(*args, recommended=state.recommended_mechanism)
+        except MechanismNotFoundError as exc:
+            raise ToolArgumentError(str(exc)) from None
+        except Exception as exc:
+            # Read-only tools: report the failure without putting the whole session in error status.
+            logger.exception("Mechanism inspection failed")
+            return {"error": f"{type(exc).__name__}: {exc}"}
+
+    def inspect_mechanism(self, arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:
+        return self._inspect(self.inspector.inspect, arguments["mechanism"], state=state)
+
+    def check_species_in_mechanism(self, arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:
+        return self._inspect(self.inspector.check_species, arguments["mechanism"], arguments["species"],
+                             state=state)
+
+    def compare_mechanisms(self, arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:
+        return self._inspect(self.inspector.compare, arguments["mechanism"], arguments.get("reference"),
+                             state=state)
 
     @staticmethod
     def _merge(current: InputParameters, candidate: InputParameters) -> InputParameters:
