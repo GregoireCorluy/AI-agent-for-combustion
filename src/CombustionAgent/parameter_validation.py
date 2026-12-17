@@ -1,4 +1,5 @@
 """Deterministic normalization and validation of extracted input parameters."""
+import difflib
 import re
 import os
 import unicodedata
@@ -10,8 +11,15 @@ from .database import MechanismDatabase
 
 class ParameterValidator:
     def __init__(self, database_path, mechanism_dir="data/detailed_mechanisms"):
+        # The database is only used for the application-regime keywords; mechanism names and
+        # fuel species are checked against the mechanism files in mechanism_dir.
         self.database_path = database_path
         self.mechanism_dir = Path(mechanism_dir)
+        self._species_cache: dict[Path, tuple[float, list[str]]] = {}
+
+    def available_mechanisms(self) -> list[str]:
+        """Names of the detailed mechanisms available on disk (YAML file names without extension)."""
+        return sorted(path.stem for path in self.mechanism_dir.glob("*.yaml"))
 
     def validate(self, params):
         params = params.model_copy(deep=True)
@@ -36,9 +44,8 @@ class ParameterValidator:
         if input_parameters.mechanism is None:
             return input_parameters, messages
 
-        path = str(self.mechanism_dir) + os.sep
-        gas = ct.Solution(path + input_parameters.mechanism + ".yaml")
-        mechanism_species = set(gas.species_names)
+        mechanism_species = self.mechanism_species(input_parameters.mechanism)
+        spelling = {name.upper(): name for name in mechanism_species}
 
         for field_name in ["retained_species", "target_species"]:
 
@@ -53,8 +60,10 @@ class ParameterValidator:
 
             for species in species_list:
 
-                if species in mechanism_species:
-                    valid_species.append(species)
+                # Case-insensitive, using the mechanism's own spelling (e.g. nc7h16 -> NC7H16)
+                found = spelling.get(species.upper())
+                if found is not None:
+                    valid_species.append(found)
                 else:
                     removed_species.append(species)
 
@@ -68,10 +77,20 @@ class ParameterValidator:
             )
 
             if removed_species:
-                messages.append(
-                    f"Removed species from {field_name.replace('_', ' ')} because not present "
-                    f"in mechanism: {list(dict.fromkeys(removed_species))}"
-                )
+                removed_species = list(dict.fromkeys(removed_species))
+                message = (f"Removed species from {field_name.replace('_', ' ')} because not present "
+                           f"in mechanism: {removed_species}")
+                # Suggest only for species found in no mechanism at all (likely typos). A species
+                # from another mechanism or a group expansion (NOx -> N2O) is simply absent here.
+                hints = []
+                for species in removed_species:
+                    if not self.mechanisms_containing(species):
+                        similar = similar_species(species, mechanism_species)
+                        if similar:
+                            hints.append(f"{species} -> {similar}")
+                if hints:
+                    message += f". Similar species in this mechanism (possible typo): {'; '.join(hints)}"
+                messages.append(message)
 
         return input_parameters, messages
 
@@ -348,9 +367,7 @@ class ParameterValidator:
         ):
             return input_parameters, messages
 
-        path = "data/detailed_mechanisms/"
-        gas = ct.Solution(path + input_parameters.mechanism + ".yaml")
-        mechanism_species = set(gas.species_names)
+        mechanism_species = set(self.mechanism_species(input_parameters.mechanism))
 
         original_species = list(input_parameters.retained_species)
 
@@ -396,12 +413,13 @@ class ParameterValidator:
         if input_parameters.mechanism is None:
             return input_parameters, messages
 
-        database = MechanismDatabase(self.database_path)
-        mechanism_names = database.get_unique_mechanisms()
+        # Match against the mechanism files that actually exist (data/detailed_mechanisms/*.yaml),
+        # so a matched name always has a file for DRGEP and the species checks.
+        mechanism_names = self.available_mechanisms()
 
         user_mechanism = input_parameters.mechanism
 
-        matched_mechanism = match_mechanism_name(
+        matched_mechanism, candidates = match_mechanism(
             user_mechanism,
             mechanism_names,
         )
@@ -413,19 +431,30 @@ class ParameterValidator:
             if user_mechanism.strip() != matched_mechanism:
                 messages.append(
                     f"MECHANISM: The mechanism name '{user_mechanism}' "
-                    f"was matched to the database mechanism '{matched_mechanism}'."
+                    f"was matched to the available mechanism '{matched_mechanism}'."
                 )
 
             input_parameters.mechanism = matched_mechanism
+
+        # Several mechanisms fit equally well: let the user choose
+        elif candidates:
+
+            messages.append(
+                f"MECHANISM: The mechanism name '{user_mechanism}' "
+                f"matches several available mechanisms: {candidates}. "
+                f"The mechanism parameter has been set to None; ask the user which one to use."
+            )
+
+            input_parameters.mechanism = None
 
         # No matching mechanism was found
         else:
 
             messages.append(
                 f"MECHANISM: The mechanism name '{user_mechanism}' "
-                f"could not be recognized in the mechanism database. "
+                f"does not match any available mechanism. "
                 f"The mechanism parameter has been set to None and must be "
-                f"provided again by the user."
+                f"provided again by the user. Available mechanisms: {mechanism_names}."
             )
 
             input_parameters.mechanism = None
@@ -463,7 +492,13 @@ class ParameterValidator:
             if standardized_species:
                 messages.append(f"List of species provided by the user {standardized_species} recognized for {field_name}")
             if not_recognized_species:
-                messages.append(f"List of species provided by the user {not_recognized_species} not recognized as chemical species for {field_name}")
+                message = (f"List of species provided by the user {not_recognized_species} "
+                           f"not recognized as chemical species for {field_name}")
+                hints = [f"{name} -> {similar}" for name in not_recognized_species
+                         if (similar := similar_names(name))]
+                if hints:
+                    message += f". Similar species names (possible typo): {'; '.join(hints)}"
+                messages.append(message)
 
             setattr(
                 input_parameters,
@@ -482,17 +517,8 @@ class ParameterValidator:
         if not input_parameters.fuel:
             return input_parameters, messages
 
-        database = MechanismDatabase(self.database_path)
-
-        # Get all fuel species occurring in the database
-        database_fuels = {
-            fuel.strip().upper()
-            for case in database.cases
-            for fuel in case.get("fuel", [])
-        }
-
         # --------------------------------------------------------
-        # 1. Standardize fuel species names
+        # 1. Standardize fuel species names (common name -> formula)
         # --------------------------------------------------------
 
         standardized_fuel = []
@@ -539,68 +565,134 @@ class ParameterValidator:
         input_parameters.fuel = standardized_fuel
 
         # --------------------------------------------------------
-        # 2. Check whether fuel species occur in the database
-        # --------------------------------------------------------
-
-        for component in input_parameters.fuel:
-
-            species = component.species
-
-            if species not in database_fuels:
-
-                messages.append(
-                    f"FUEL: The fuel species '{species}' "
-                    f"is not present in the mechanism database. "
-                    f"The fuel parameter has been set to None "
-                    f"and must be provided again by the user."
-                )
-
-                input_parameters.fuel = None
-                return input_parameters, messages
-
-        # --------------------------------------------------------
-        # 3. Check whether fuel species exist in the mechanism
+        # 2. Check the fuel species against the mechanism files
         # --------------------------------------------------------
 
         if input_parameters.mechanism is not None:
-
-            path = "data/detailed_mechanisms/"
-
-            try:
-                gas = ct.Solution(
-                    path + input_parameters.mechanism + ".yaml"
-                )
-
-                mechanism_species = set(gas.species_names)
-
-            except Exception as e:
-
-                messages.append(
-                    f"FUEL: Could not load the mechanism "
-                    f"'{input_parameters.mechanism}' to verify "
-                    f"the fuel species."
-                )
-
-                return input_parameters, messages
-
+            # A mechanism is selected: use its own spelling of each species (e.g. nC7H16 vs
+            # NC7H16). A fuel it lacks is kept and reported as a conflict (fuel_mechanism_conflicts),
+            # since either the fuel or the mechanism may be the wrong value.
+            spelling = {sp.upper(): sp for sp in self.mechanism_species(input_parameters.mechanism)}
             for component in input_parameters.fuel:
-
-                species = component.species
-
-                if species not in mechanism_species:
-
+                species = spelling.get(component.species.upper())
+                if species is None and not self.mechanisms_containing(component.species):
+                    # In no mechanism at all: a typo or an unknown species, not a mechanism choice.
+                    similar = similar_species(component.species, self.all_species())
                     messages.append(
-                        f"FUEL: The fuel species '{species}' "
-                        f"is not present in the mechanism "
-                        f"'{input_parameters.mechanism}'. "
-                        f"The fuel parameter has been set to None "
-                        f"and must be provided again by the user."
+                        f"FUEL: The fuel species '{component.species}' is not present in any available "
+                        f"mechanism."
+                        + (f" Similar species: {similar} (possible typo)." if similar else "")
+                        + " The fuel parameter has been set to None and must be provided again by the user."
                     )
-
                     input_parameters.fuel = None
                     return input_parameters, messages
+                if species is None:
+                    similar = similar_species(component.species, spelling.values())
+                    messages.append(
+                        f"FUEL: The fuel species '{component.species}' is not present in the selected "
+                        f"mechanism '{input_parameters.mechanism}'. Mechanisms containing it: "
+                        f"{self.mechanisms_containing(component.species)}."
+                        + (f" Similar species in this mechanism: {similar} (possible typo)." if similar else "")
+                        + " Ask the user whether to change the mechanism or the fuel."
+                    )
+                elif species != component.species:
+                    messages.append(
+                        f"FUEL: The fuel species '{component.species}' is written '{species}' in "
+                        f"the mechanism '{input_parameters.mechanism}'."
+                    )
+                    component.species = species
+            return input_parameters, messages
+
+        # No mechanism selected yet: the fuel must exist in at least one available mechanism.
+        for component in input_parameters.fuel:
+            containing = self.mechanisms_containing(component.species)
+            if not containing:
+                similar = similar_species(component.species, self.all_species())
+                messages.append(
+                    f"FUEL: The fuel species '{component.species}' is not present in any available "
+                    f"mechanism."
+                    + (f" Similar species: {similar} (possible typo)." if similar else "")
+                    + " The fuel parameter has been set to None and must be provided again by the user."
+                )
+                input_parameters.fuel = None
+                return input_parameters, messages
+            messages.append(
+                f"FUEL: The fuel species '{component.species}' is available in the mechanisms: {containing}."
+            )
 
         return input_parameters, messages
+
+    # ------------------------------------------------------------------
+    # Species of the available mechanisms (cached: large mechanisms take seconds to load)
+    # ------------------------------------------------------------------
+
+    def mechanism_species(self, mechanism: str) -> list[str]:
+        """Species names of a detailed mechanism, read once per file version."""
+        path = self.mechanism_dir / f"{mechanism}.yaml"
+        mtime = path.stat().st_mtime
+        cached = self._species_cache.get(path)
+        if cached is None or cached[0] != mtime:
+            cached = (mtime, list(ct.Solution(str(path)).species_names))
+            self._species_cache[path] = cached
+        return cached[1]
+
+    def all_species(self) -> set[str]:
+        """Union of the species of all available mechanisms."""
+        names: set[str] = set()
+        for mechanism in self.available_mechanisms():
+            try:
+                names.update(self.mechanism_species(mechanism))
+            except Exception:
+                continue
+        return names
+
+    def mechanisms_containing(self, species: str) -> list[str]:
+        """Available mechanisms that contain the species (case-insensitive)."""
+        wanted = species.upper()
+        found = []
+        for mechanism in self.available_mechanisms():
+            try:
+                names = self.mechanism_species(mechanism)
+            except Exception:  # an unreadable file must not break validation
+                continue
+            if any(name.upper() == wanted for name in names):
+                found.append(mechanism)
+        return found
+
+    def fuel_mechanism_conflicts(self, params: InputParameters) -> list[str]:
+        """Fuel species missing from the selected mechanism; these block DRGEP until resolved."""
+        if not params.fuel or params.mechanism is None:
+            return []
+        try:
+            names = {name.upper() for name in self.mechanism_species(params.mechanism)}
+        except Exception:
+            return []
+        conflicts = []
+        for component in params.fuel:
+            if component.species and component.species.upper() not in names:
+                # Worded without "fuel" on purpose: tools.py treats errors naming a field as missing.
+                conflicts.append(
+                    f"mechanism mismatch: species {component.species} is not in mechanism "
+                    f"'{params.mechanism}'; mechanisms containing it: "
+                    f"{self.mechanisms_containing(component.species)}"
+                )
+        return conflicts
+
+def similar_species(species: str, candidates, limit: int = 3) -> list[str]:
+    """Species names close to a possibly mistyped one, for suggestions only (never applied)."""
+    by_upper = {name.upper(): name for name in candidates}
+    close = difflib.get_close_matches(species.upper(), list(by_upper), n=limit, cutoff=0.6)
+    return [by_upper[name] for name in close]
+
+
+def similar_names(text: str, limit: int = 3) -> list[str]:
+    """Known species names close to an unrecognized one, as 'name (formula)', for suggestions only."""
+    table = {**SPECIES_ALIASES, **SPECIES_GROUPS}
+    names = [key for key in table if len(key) >= 4 and key.replace(" ", "").isalpha()]
+    close = difflib.get_close_matches(normalize_name(text), names, n=limit, cutoff=0.6)
+    return [f"{name} ({', '.join(table[name]) if isinstance(table[name], list) else table[name]})"
+            for name in close]
+
 
 def normalize_name(name: str) -> str:
     name = unicodedata.normalize("NFKD", name)
@@ -623,34 +715,75 @@ def normalize_name(name: str) -> str:
 
     return name
 
+# Words that say nothing about which mechanism is meant (fuel, generic terms).
+GENERIC_MECHANISM_WORDS = {
+    "mech", "mechanism", "mechanisms", "model", "kinetic", "kinetics", "detailed", "reduced",
+    "skeletal", "version", "the", "and", "with", "for", "only",
+    "nh3", "ammonia", "h2", "hydrogen", "ch4", "methane", "fuel", "fuels",
+}
+
+
+def _distinctive_words(normalized: str) -> list[str]:
+    """Words that identify a mechanism (author, name), e.g. 'konnov', 'gri', 'c3mech'."""
+    return [word for word in normalized.split()
+            if sum(char.isalpha() for char in word) >= 3 and word not in GENERIC_MECHANISM_WORDS]
+
+
+def match_mechanism(
+                    user_name: str,
+                    mechanisms: list[str],
+                    threshold: int = 50,
+                    margin: int = 3,
+                ) -> tuple[str | None, list[str]]:
+    """Fuzzy-match a user mechanism name to one of the available mechanism names.
+
+    Returns (match, []) for a clear match, (None, candidates) when several mechanisms fit
+    equally well (the user must choose), and (None, []) when nothing fits.
+
+    A distinctive word of the user's name (author or mechanism name, typos tolerated) must
+    appear in the candidate, so a name like 'Okafor 2018' is not matched to another
+    author's mechanism of the same year.
+    """
+    normalized_user = normalize_name(user_name)
+    normalized_mechanisms = {normalize_name(name): name for name in mechanisms}
+
+    if normalized_user in normalized_mechanisms:
+        return normalized_mechanisms[normalized_user], []
+
+    words = _distinctive_words(normalized_user)
+    candidates = [
+        normalized for normalized in normalized_mechanisms
+        if not words or any(fuzz.partial_ratio(word, normalized) >= 80 for word in words)
+    ]
+    if not candidates:
+        return None, []
+    if words and len(candidates) == 1:
+        # The distinctive word identifies a single mechanism (e.g. 'GRI-Mech 3.0' -> GRI3.0-1999-CH4).
+        return normalized_mechanisms[candidates[0]], []
+
+    # Rank by overall similarity, then by word overlap to break ties.
+    scored = sorted(
+        ((fuzz.WRatio(normalized_user, c), fuzz.token_set_ratio(normalized_user, c), c) for c in candidates),
+        reverse=True,
+    )
+    best_wratio, best_tset, best = scored[0]
+    if best_wratio < threshold:
+        return None, []
+
+    tied = [c for wratio, tset, c in scored
+            if best_wratio - wratio <= margin and best_tset - tset <= margin]
+    if len(tied) > 1:
+        return None, [normalized_mechanisms[c] for c in tied]
+    return normalized_mechanisms[best], []
+
+
 def match_mechanism_name(
                             user_name: str,
                             mechanisms: list[str],
                             threshold: int = 50,
                         ) -> str | None:
-
-    normalized_user = normalize_name(user_name)
-
-    normalized_mechanisms = {
-        normalize_name(name): name
-        for name in mechanisms
-    }
-
-    result = process.extractOne(
-        normalized_user,
-        normalized_mechanisms.keys(),
-        scorer=fuzz.WRatio,
-    )
-
-    if result is None:
-        return None
-
-    matched_normalized, score, _ = result
-
-    if score >= threshold:
-        return normalized_mechanisms[matched_normalized]
-
-    return None
+    """Best match only (None if nothing fits or the name is ambiguous)."""
+    return match_mechanism(user_name, mechanisms, threshold)[0]
 
 def match_application_regimes(
                                 user_keywords: list[str],
@@ -783,70 +916,73 @@ SPECIES_GROUPS = {
     "hydrogen oxides": ["OH", "HO2", "H2O2", "H2O"],
 }
 
+# A chemical formula or mechanism species name: element-like tokens (C2H4, HCN, NC7H16, CH3OH).
+_FORMULA_RE = re.compile(r"^(?:[A-Z][a-z]?\d*|[()*,\-])+$")
+
+
+def looks_like_formula(text: str) -> bool:
+    """True for formula-like input, which must never be fuzzy-matched (NH3, NH2, N2H3 differ by one
+    character). Names such as 'hydrogen' or 'Ammonia' return False."""
+    text = text.strip()
+    if not text or " " in text:
+        return False
+    return any(char.isdigit() for char in text) or bool(_FORMULA_RE.match(text))
+
+
+def _fuzzy_name_match(normalized: str, table: dict, threshold: int = 80, margin: int = 3):
+    """Typo-tolerant match of a species *name* (e.g. 'hydorgen', 'amonia') against the name keys
+    of table. Formula keys ('h', 'h2', 'nh3') are excluded: partial matching against them maps
+    almost anything to H or H2. Returns None when no name is close enough, or when two names
+    for different species are about equally close."""
+    names = [key for key in table if len(key) >= 4 and key.replace(" ", "").isalpha()]
+    scored = process.extract(normalized, names, scorer=fuzz.ratio, limit=5)
+    if not scored or scored[0][1] < threshold:
+        return None
+    best = table[scored[0][0]]
+    rivals = [table[key] for key, score, _ in scored[1:]
+              if scored[0][1] - score <= margin and table[key] != best]
+    return None if rivals else best
+
+
 def standardize_species_name(
                                 species: str,
-                                threshold: int = 70,
                             ) -> list[str] | None:
+    """Common name, group or formula -> list of species formulas.
 
+    Exact aliases and groups first ('ammonia' -> NH3, 'NOx' -> NO, NO2, N2O). Formula-like input
+    is returned unchanged (its existence is checked against the mechanism later). Other names are
+    matched with typo tolerance. None if not recognized.
+    """
     normalized = normalize_name(species)
 
-    # Exact species alias
     if normalized in SPECIES_ALIASES:
         return [SPECIES_ALIASES[normalized]]
-
-    # Exact species group
     if normalized in SPECIES_GROUPS:
         return SPECIES_GROUPS[normalized].copy()
 
-    # Fuzzy matching against both aliases and groups
-    all_names = list(SPECIES_ALIASES) + list(SPECIES_GROUPS)
+    if looks_like_formula(species):
+        return [species.strip()]
 
-    result = process.extractOne(
-        normalized,
-        all_names,
-        scorer=fuzz.WRatio,
-    )
-
-    if result is None:
+    match = _fuzzy_name_match(normalized, {**SPECIES_ALIASES, **SPECIES_GROUPS})
+    if match is None:
         return None
+    return match.copy() if isinstance(match, list) else [match]
 
-    matched_name, score, _ = result
-
-    if score < threshold:
-        return None
-
-    if matched_name in SPECIES_ALIASES:
-        return [SPECIES_ALIASES[matched_name]]
-
-    return SPECIES_GROUPS[matched_name].copy()
 
 def standardize_fuel_species(
                                 species: str,
-                                threshold: int = 70,
                             ) -> str | None:
-
+    """Common name or formula -> one fuel species formula (no groups). See standardize_species_name."""
     normalized = normalize_name(species)
 
-    # Exact species alias
     if normalized in SPECIES_ALIASES:
         return SPECIES_ALIASES[normalized]
 
-    # Fuzzy matching against species aliases only
-    result = process.extractOne(
-        normalized,
-        SPECIES_ALIASES.keys(),
-        scorer=fuzz.WRatio,
-    )
+    if looks_like_formula(species):
+        return species.strip()
 
-    if result is None:
-        return None
+    return _fuzzy_name_match(normalized, SPECIES_ALIASES)
 
-    matched_name, score, _ = result
-
-    if score < threshold:
-        return None
-
-    return SPECIES_ALIASES[matched_name]
 
 def preserve_existing_parameters(original: InputParameters,
                                 filled: InputParameters,

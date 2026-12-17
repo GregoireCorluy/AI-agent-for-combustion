@@ -316,7 +316,8 @@ class CombustionTools:
         normalized, messages = self.validator.validate(candidate)
         state.input_parameters = normalized
         state.validation_messages = messages
-        state.validation_errors = self._consistency_errors(normalized)
+        state.validation_errors = (self._consistency_errors(normalized)
+                                   + self.validator.fuel_mechanism_conflicts(normalized))
         state.missing_required_fields = [
             field for field in self.REQUIRED_FOR_DRGEP
             if getattr(normalized, field) is None

@@ -38,6 +38,8 @@ or when the user describes an entirely different case. For every follow-up (answ
 questions, added details, corrections) call modify_input_parameters, and write its instruction
 so that it contains the user's information verbatim (e.g. "User answered: 10 to 20 bar").
 Keep questions concise and ask only what is needed to continue.
+When a validation message lists similar species (possible typo), ask the user whether they meant
+one of them; never apply a suggestion yourself.
 Mechanism tools: use inspect_mechanism, check_species_in_mechanism and compare_mechanisms to
 answer questions about a detailed or reduced mechanism (size, species present, what a reduction
 removed). They are read-only and never change the input parameters, so do not call the parameter
@@ -129,7 +131,7 @@ class Agent:
         self.model_manager = ModelManager(specs)
         self.project_manager = ProjectManager(project_path)
         self.registry = ToolRegistry()
-        CombustionTools(self.model_manager, database_path).register(self.registry)
+        CombustionTools(self.model_manager, self.database_path).register(self.registry)
         self.opening_message = model_opening_message or (
             "Describe the combustion simulation or mechanism reduction you want to perform."
         )
