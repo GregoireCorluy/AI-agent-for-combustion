@@ -1,4 +1,3 @@
-import questionary
 import shutil
 import json
 import re
@@ -15,7 +14,17 @@ class ProjectManager:
 
         self.selected_project_path: Path | None = None
 
+    def open_project(self, project_id: str) -> Path:
+        """Select an existing project without any prompt (used by Agent.open_project)."""
+        project_dir = self.project_path / project_id
+        if not (project_dir / "project.json").is_file():
+            raise ValueError(f"Unknown project {project_id!r} in {self.project_path}")
+        self.selected_project_path = project_dir
+        return project_dir
+
     def select_project(self):
+        """Terminal menu: choose an existing project or create a new one."""
+        import questionary  # terminal-only dependency
 
         # clean and remove empty projects
         self.clean_projects()

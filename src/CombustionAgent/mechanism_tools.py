@@ -1,8 +1,8 @@
 """Read-only inspection of detailed and reduced Cantera mechanisms.
 
 Each function returns a small summary for the orchestrator (counts, short lists) and
-prints the full lists for the user in a console panel, so long species and reaction
-lists never enter the LLM context.
+shows the full lists to the user as a panel (terminal or web, see output.py), so long
+species and reaction lists never enter the LLM context.
 """
 from __future__ import annotations
 
@@ -12,10 +12,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from rich.panel import Panel
-from rich.text import Text
-
-from .console import console
+from .output import show_panel
 from .parameter_validation import match_mechanism_name, standardize_species_name
 
 DETAILED_DIR = Path("data/detailed_mechanisms")
@@ -31,6 +28,11 @@ _REDUCED_RE = re.compile(
 MAX_SPECIES_FOR_LLM = 30          # removed species names sent to the orchestrator
 MAX_REACTIONS_DISPLAYED = 500     # reactions printed in the console panel
 MAX_REDUCED_SUGGESTIONS = 10      # reduced names listed when a name cannot be resolved
+
+
+def _code_block(text: str) -> str:
+    """Fenced block: keeps alignment and shows equations literally (no Markdown/HTML parsing)."""
+    return f"```text\n{text}\n```"
 
 
 class MechanismNotFoundError(Exception):
@@ -118,18 +120,17 @@ class MechanismInspector:
         species = list(gas.species_names)
         equations = [r.equation for r in gas.reactions()]
 
-        body = Text()
-        body.append(f"File: {info['path']}\n")
-        body.append(f"{len(species)} species, {len(equations)} reactions, "
-                    f"elements: {', '.join(gas.element_names)}\n\n")
-        body.append("Species:\n", style="bold")
-        body.append(", ".join(species) + "\n\n")
-        body.append("Reactions:\n", style="bold")
-        for i, eq in enumerate(equations[:MAX_REACTIONS_DISPLAYED], start=1):
-            body.append(f"{i:>5}  {eq}\n")
+        reaction_lines = [f"{i:>5}  {eq}" for i, eq in enumerate(equations[:MAX_REACTIONS_DISPLAYED], start=1)]
         if len(equations) > MAX_REACTIONS_DISPLAYED:
-            body.append(f"  ... {len(equations) - MAX_REACTIONS_DISPLAYED} more reactions in the file.\n")
-        console.print(Panel(body, title=f"Mechanism {info['label']}", border_style="blue", title_align="left"))
+            reaction_lines.append(f"  ... {len(equations) - MAX_REACTIONS_DISPLAYED} more reactions in the file.")
+        show_panel(
+            f"File: `{info['path']}`\n\n"
+            f"**{len(species)} species, {len(equations)} reactions**, "
+            f"elements: {', '.join(gas.element_names)}\n\n"
+            f"**Species**\n\n{_code_block(', '.join(species))}\n\n"
+            f"**Reactions**\n\n{_code_block(chr(10).join(reaction_lines))}",
+            title=f"Mechanism {info['label']}",
+        )
 
         result = {
             "mechanism": info["label"], "kind": info["kind"],
@@ -143,6 +144,7 @@ class MechanismInspector:
         return result
 
     def check_species(self, name: str, species: list[str], recommended: str | None = None) -> dict[str, Any]:
+        """ Check whether the requested species are present in the mechanism, and how many reactions they participate in."""
         info = self.resolve(name, recommended)
         gas = self.load(info["path"])
         by_upper = {sp.upper(): sp for sp in gas.species_names}
@@ -165,16 +167,12 @@ class MechanismInspector:
                              "present": found is not None,
                              "n_reactions": participation[found] if found else 0})
 
-        body = Text()
+        lines = []
         for row in rows:
-            mark, style = ("present", "green") if row["present"] else ("absent", "red")
             label = row["species"] if row["species"] == row["requested"] else f"{row['species']} ({row['requested']})"
-            body.append(f"{label:<30} ", style="bold")
-            body.append(mark, style=style)
-            if row["present"]:
-                body.append(f"  - in {row['n_reactions']} reactions")
-            body.append("\n")
-        console.print(Panel(body, title=f"Species in {info['label']}", border_style="blue", title_align="left"))
+            status = f"present, in {row['n_reactions']} reactions" if row["present"] else "**absent**"
+            lines.append(f"- **{label}**: {status}")
+        show_panel("\n".join(lines), title=f"Species in {info['label']}")
 
         return {"mechanism": info["label"], "kind": info["kind"], "species": rows}
 
@@ -208,28 +206,29 @@ class MechanismInspector:
         n_sp, n_rx = gas.n_species, gas.n_reactions
         n_sp_ref, n_rx_ref = ref.n_species, ref.n_reactions
 
-        body = Text()
-        body.append(f"{'':<12}{'species':>10}{'reactions':>12}\n", style="bold")
-        body.append(f"{'reference':<12}{n_sp_ref:>10}{n_rx_ref:>12}   {ref_info['label']}\n")
-        body.append(f"{'compared':<12}{n_sp:>10}{n_rx:>12}   {info['label']}\n")
-        body.append(f"{'remaining':<12}{100 * n_sp / n_sp_ref:>9.1f}%{100 * n_rx / n_rx_ref:>11.1f}%\n\n")
-        body.append(f"Removed species ({len(removed_species)}):\n", style="bold")
-        body.append((", ".join(removed_species) or "none") + "\n\n")
-        body.append(f"Removed reactions ({len(removed_reactions)}):\n", style="bold")
-        for eq, involved in removed_with_species[:MAX_REACTIONS_DISPLAYED]:
-            body.append(f"  {eq}")
-            if involved:
-                body.append(f"   [{', '.join(involved)}]", style="dim")
-            body.append("\n")
+        counts = (
+            f"{'':<12}{'species':>10}{'reactions':>12}\n"
+            f"{'reference':<12}{n_sp_ref:>10}{n_rx_ref:>12}   {ref_info['label']}\n"
+            f"{'compared':<12}{n_sp:>10}{n_rx:>12}   {info['label']}\n"
+            f"{'remaining':<12}{100 * n_sp / n_sp_ref:>9.1f}%{100 * n_rx / n_rx_ref:>11.1f}%"
+        )
+        removed_lines = [f"{eq}   [{', '.join(involved)}]" if involved else eq
+                         for eq, involved in removed_with_species[:MAX_REACTIONS_DISPLAYED]]
         if len(removed_with_species) > MAX_REACTIONS_DISPLAYED:
-            body.append(f"  ... {len(removed_with_species) - MAX_REACTIONS_DISPLAYED} more.\n")
+            removed_lines.append(f"... {len(removed_with_species) - MAX_REACTIONS_DISPLAYED} more.")
+        body = (
+            f"{_code_block(counts)}\n\n"
+            f"**Removed species ({len(removed_species)})**\n\n"
+            f"{_code_block(', '.join(removed_species) or 'none')}\n\n"
+            f"**Removed reactions ({len(removed_reactions)})**, with the removed species they involve\n\n"
+            f"{_code_block(chr(10).join(removed_lines) or 'none')}"
+        )
         if added_species or added_reactions:
-            body.append(f"\nOnly in the compared mechanism: {len(added_species)} species, "
-                        f"{len(added_reactions)} reactions.\n", style="yellow")
+            body += (f"\n\n**Only in the compared mechanism:** {len(added_species)} species, "
+                     f"{len(added_reactions)} reactions.")
             if added_species:
-                body.append(", ".join(added_species) + "\n")
-        console.print(Panel(body, title=f"Compare {info['label']} vs {ref_info['label']}",
-                            border_style="blue", title_align="left"))
+                body += "\n\n" + _code_block(", ".join(added_species))
+        show_panel(body, title=f"Compare {info['label']} vs {ref_info['label']}")
 
         result = {
             "mechanism": info["label"], "reference": ref_info["label"],

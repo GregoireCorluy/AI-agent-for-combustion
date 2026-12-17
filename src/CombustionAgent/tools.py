@@ -11,13 +11,11 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 from jsonschema import Draft202012Validator
-from rich.panel import Panel
-from rich.text import Text
-
 from .agent_tool import AgentToolMechReduction
-from .console import console, logger
+from .console import logger
 from .mechanism_tools import MechanismInspector, MechanismNotFoundError
 from .model_manager import ModelManager
+from .output import show_debug
 from .parameter_validation import ParameterValidator
 from .parameters import InputParameters
 from .state import AgentState
@@ -122,8 +120,7 @@ def debug_enabled() -> bool:
 
 def _debug_panel(title: str, body: str, style: str) -> None:
     if debug_enabled():
-        # Text() prints the content literally, so brackets in prompts are not read as rich markup.
-        console.print(Panel(Text(body), title=title, border_style=style, title_align="left"))
+        show_debug(body, title=title, style=style)
 
 
 def _debug_llm_input(role: str, messages: list[dict[str, str]]) -> None:
@@ -209,7 +206,8 @@ class CombustionTools:
         ))
         registry.register(RegisteredTool(
             name="Ask_question_to_user",
-            description="Ask one concise clarification question and return the user's answer.",
+            description=("Ask the user one concise clarification question. This ends the current turn; "
+                         "the user's answer arrives as their next message."),
             parameters={"type": "object", "properties": {
                 "question": {"type": "string"}}, "required": ["question"],
                 "additionalProperties": False},

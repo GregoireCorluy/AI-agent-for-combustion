@@ -7,11 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import questionary
-from rich.markdown import Markdown
-from rich.panel import Panel
 
-from .console import console, logger
+from .console import logger
 from .model_manager import ModelManager
+from .output import show_message, show_status
 from .project_manager import ProjectManager
 from .state import AgentState, ChatMessage, ToolEvent
 from .tools import (
@@ -102,7 +101,14 @@ def default_model_specs() -> dict[str, dict[str, Any]]:
 
 
 class Agent:
-    """A bounded tool loop."""
+    """A bounded tool loop.
+
+    Interface-independent session API, used by the terminal (main) and the web UI (scripts/web.py):
+        open_project(project_id, new_project)  load a project and show its opening message
+        handle_message(text)                   run one user turn
+        close_session()                        save a consistent state when leaving
+    Everything shown to the user goes through output.emit, so the interface decides how to display it.
+    """
 
     def __init__(self, model_name: str | None = None, model_opening_message: str = "",
                  model_opening_message_criteria: str = "", model_opening_message_iteration: str = "",
@@ -122,13 +128,23 @@ class Agent:
         self.opening_message = model_opening_message or (
             "Describe the combustion simulation or mechanism reduction you want to perform."
         )
+        self.state: AgentState | None = None
 
-    def main(self) -> None:
-        project_id, new_project = self.project_manager.select_project()
-        if not project_id:
-            self.model_manager.unload_model()
-            return
+    # ------------------------------------------------------------------ session API
+
+    def open_project(self, project_id: str, new_project: bool = False, announce: bool = True) -> AgentState:
+        """Make project_id the active project and load its saved state.
+
+        With announce=True, show the opening message: a summary of the saved work for a resumed
+        project, otherwise the default opening message. announce=False only reactivates the
+        project (the web UI uses it when several browser tabs share one agent).
+        """
+        self.close_session()
+        self.project_manager.open_project(project_id)
         state = self._load_state(project_id, new_project)
+        self.state = state
+        if not announce:
+            return state
         if not new_project and self._has_saved_work(state):
             # Resumed project: open with a summary built from the saved state (no LLM call,
             # so it only reports what was actually saved).
@@ -144,23 +160,45 @@ class Agent:
             if not history or history[-1].content != self.opening_message:
                 history.append(ChatMessage(role="assistant", content=self.opening_message))
                 self._save_state(state)
+        return state
 
+    def handle_message(self, text: str) -> None:
+        """Run one user turn on the active project; outputs are emitted as they happen."""
+        state = self.state
+        if state is None:
+            raise RuntimeError("No project is open: call open_project first.")
+        state.user_message = text.strip()
+        state.pending_question = None  # any open question is answered by this message
+        state.conversation_history.append(ChatMessage(role="user", content=state.user_message))
+        self._save_state(state)
+        self._run_turn(state)
+
+    def close_session(self) -> None:
+        """Leave the active project in a consistent saved state."""
+        state = self.state
+        if state is not None and state.status == "running":
+            # Interrupted during DRGEP: no results were recorded.
+            state.recompute_status()
+            self._save_state(state)
+
+    # ------------------------------------------------------------------ terminal interface
+
+    def main(self) -> None:
+        """Command-line interface: project menu, then a prompt loop until exit/quit/Ctrl+C."""
         try:
+            project_id, new_project = self.project_manager.select_project()
+            if not project_id:
+                return
+            self.open_project(project_id, new_project)
             while True:
                 user_input = questionary.text("You:").ask()
                 if user_input is None or user_input.strip().lower() in {"exit", "quit"}:
                     break
-                state.user_message = user_input.strip()
-                state.pending_question = None
-                state.conversation_history.append(ChatMessage(role="user", content=state.user_message))
-                self._save_state(state)
-                self._run_turn(state)
+                self.handle_message(user_input)
         except KeyboardInterrupt:
-            console.print("\n[yellow]Conversation interrupted.[/yellow]")
+            show_status("\nConversation interrupted.", style="yellow")
         finally:
-            if state.status == "running":
-                state.recompute_status()
-                self._save_state(state)
+            self.close_session()
             self.model_manager.unload_model()
 
     def _normalize_decision(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -241,7 +279,7 @@ class Agent:
             tool = None
             try:
                 tool = self.registry.get(decision.tool)
-                console.print(f"[bold cyan]Running {tool.name}...[/bold cyan]")
+                show_status(f"Running {tool.name}...")
                 result = self.registry.call(decision.tool, decision.arguments, state)
                 last_failed_call = None
                 consecutive_identical_failures = 0
@@ -273,15 +311,13 @@ class Agent:
                 self._save_state(state)
                 return
 
-            if tool is not None and tool.name == "Ask_question_to_user":
-                answer = questionary.text(result["question"]).ask()
-                if answer is None:
-                    return
-                state.user_message = answer.strip()
-                state.pending_question = None
+            if tool is not None and tool.name == "Ask_question_to_user" and "question" in result:
+                # The question ends the turn; the user's next message is the answer
+                # (state.pending_question stays set until then).
+                self._show(result["question"])
                 state.conversation_history.append(ChatMessage(role="assistant", content=result["question"]))
-                state.conversation_history.append(ChatMessage(role="user", content=state.user_message))
                 self._save_state(state)
+                return
         else:
             message = "I reached the action limit for this turn. Please tell me how you would like to continue."
             self._show(message)
@@ -428,4 +464,4 @@ class Agent:
 
     @staticmethod
     def _show(message: str, title: str = "Agent") -> None:
-        console.print(Panel(Markdown(message), title=title, border_style="cyan", title_align="left"))
+        show_message(message, title=title)
