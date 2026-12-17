@@ -212,6 +212,16 @@ class ProjectManager:
 
         return None
 
+    def get_project_name(self) -> str | None:
+        """Name of the selected project, as stored in its project.json."""
+        if self.selected_project_path is None:
+            return None
+        project_file = Path(self.selected_project_path) / "project.json"
+        try:
+            return json.loads(project_file.read_text(encoding="utf-8")).get("name")
+        except (OSError, json.JSONDecodeError):
+            return None
+
     def get_previous_summaries(self) -> list[dict]:
 
         project_dir = Path(self.selected_project_path)

@@ -123,7 +123,14 @@ class Agent:
             self.model_manager.unload_model()
             return
         state = self._load_state(project_id, new_project)
-        if not state.conversation_history:
+        if not new_project and self._has_saved_work(state):
+            # Resumed project: open with a summary built from the saved state (no LLM call,
+            # so it only reports what was actually saved).
+            summary = self._resume_summary(state)
+            self._show(summary, title="Agent - previous session")
+            state.conversation_history.append(ChatMessage(role="assistant", content=summary))
+            self._save_state(state)
+        elif not state.conversation_history:
             self._show(self.opening_message)
             state.conversation_history.append(ChatMessage(role="assistant", content=self.opening_message))
             self._save_state(state)
@@ -311,10 +318,95 @@ class Agent:
                     if getattr(state.input_parameters, field) is None
                 ]
                 state.status = "ready" if not state.missing_required_fields else "collecting_inputs"
-                state.conversation_history.append(ChatMessage(
-                    role="assistant", content="I restored the input parameters from the last saved project iteration."
-                ))
+                # main() shows the resume summary, which covers these restored parameters.
         return state
+
+    @staticmethod
+    def _has_saved_work(state: AgentState) -> bool:
+        """True if a resumed project contains anything beyond the default opening message."""
+        has_parameters = any(value is not None for value in state.input_parameters.model_dump().values())
+        has_user_messages = any(message.role == "user" for message in state.conversation_history)
+        return has_parameters or has_user_messages or bool(state.reduction_results)
+
+    def _resume_summary(self, state: AgentState) -> str:
+        """Markdown summary of a resumed project, built only from the saved state."""
+        params = state.input_parameters
+
+        def number(value: Any) -> str:
+            return f"{value:g}" if isinstance(value, (int, float)) else str(value)
+
+        def value_range(start: Any, end: Any, unit: str | None) -> str | None:
+            if start is None and end is None:
+                return None
+            if start is None or end is None or start == end:
+                text = number(start if start is not None else end)
+            else:
+                text = f"{number(start)} to {number(end)}"
+            return f"{text} {unit}" if unit else text
+
+        name = self.project_manager.get_project_name()
+        lines = [f"**Welcome back{' to project *' + name + '*' if name else ''}.** "
+                 "Here is where we left off."]
+
+        rows = [
+            ("Mechanism", params.mechanism),
+            ("Fuel", ", ".join(f"{c.species} ({number(c.fraction)})" if c.fraction is not None else str(c.species)
+                               for c in params.fuel) if params.fuel else None),
+            ("Application / regime", ", ".join(params.application_regime) if params.application_regime else None),
+            ("Pressure", value_range(params.pressure_start, params.pressure_end, params.pressure_unit)),
+            ("Autoignition temperature", value_range(params.temperature_autoignition_start,
+                                                     params.temperature_autoignition_end, params.temperature_unit)),
+            ("Flamelet temperature", value_range(params.temperature_flamelet_start,
+                                                 params.temperature_flamelet_end, params.temperature_unit)),
+            ("Equivalence ratio", value_range(params.equivalence_ratio_start, params.equivalence_ratio_end, None)),
+            ("Target species", ", ".join(params.target_species) if params.target_species else None),
+            ("Retained species", ", ".join(params.retained_species) if params.retained_species else None),
+        ]
+        known = [f"- **{label}:** {value}" for label, value in rows if value]
+        lines.append("\n**Input parameters**\n" + ("\n".join(known) if known else "- none set yet"))
+
+        status = {
+            "collecting_inputs": "collecting inputs",
+            "ready": "ready to run DRGEP",
+            "running": "a DRGEP run was interrupted",
+            "completed": "DRGEP completed",
+            "error": "the last step ended with an error",
+        }.get(state.status, state.status)
+        status_lines = [f"**Status:** {status}"]
+        if state.missing_required_fields:
+            status_lines.append("Still missing: " + ", ".join(f"`{f}`" for f in state.missing_required_fields))
+        if state.validation_errors:
+            status_lines.append("Validation errors:\n" + "\n".join(f"- {e}" for e in state.validation_errors))
+        lines.append("\n" + "\n\n".join(status_lines))
+
+        if state.reduction_results:
+            result_lines = ["**DRGEP results**"]
+            for result in state.reduction_results:
+                mechanism = result.get("mechanism", "?")
+                if "metrics_error" in result:
+                    result_lines.append(f"- `{mechanism}`: metrics unavailable ({result['metrics_error']})")
+                    continue
+                metrics = [(label, result.get(key)) for label, key in (
+                    ("max IDT error", "maximum_idt_error_percent"),
+                    ("species", "remaining_species_percent"),
+                    ("reactions", "remaining_reactions_percent"))]
+                details = ", ".join(f"{label} {value:.1f}%" for label, value in metrics
+                                    if isinstance(value, (int, float)))
+                marker = " **(recommended)**" if mechanism == state.recommended_mechanism else ""
+                result_lines.append(f"- `{mechanism}`: {details or 'no metrics'}{marker}")
+            lines.append("\n" + "\n".join(result_lines))
+
+        if state.pending_question:
+            lines.append(f"\n**Unanswered question from last time:** {state.pending_question}")
+
+        if state.status == "completed":
+            next_step = "You can compare the mechanisms, change parameters and rerun DRGEP, or describe a new case."
+        elif state.status == "ready":
+            next_step = "You can run DRGEP, change parameters, or describe a new case."
+        else:
+            next_step = "Please provide the missing information, correct the parameters, or describe a new case."
+        lines.append("\n" + next_step)
+        return "\n".join(lines)
 
     def _save_state(self, state: AgentState) -> None:
         if self.project_manager.selected_project_path is None:
@@ -325,5 +417,5 @@ class Agent:
         temporary.replace(path)
 
     @staticmethod
-    def _show(message: str) -> None:
-        console.print(Panel(Markdown(message), title="Agent", border_style="cyan", title_align="left"))
+    def _show(message: str, title: str = "Agent") -> None:
+        console.print(Panel(Markdown(message), title=title, border_style="cyan", title_align="left"))
