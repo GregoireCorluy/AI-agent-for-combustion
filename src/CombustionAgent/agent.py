@@ -326,4 +326,4 @@ class Agent:
 
     @staticmethod
     def _show(message: str) -> None:
-        console.print(Panel(Markdown(message), title="Agent", border_style="cyan"))
+        console.print(Panel(Markdown(message), title="Agent", border_style="cyan", title_align="left"))
