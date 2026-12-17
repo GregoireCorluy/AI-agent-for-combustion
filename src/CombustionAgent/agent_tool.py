@@ -9,6 +9,7 @@ import itertools
 import logging
 import os
 import pickle
+import shutil
 from datetime import date
 import pymars.pymars as pymars
 import pymars.drgep as drgep
@@ -55,9 +56,14 @@ class AgentToolMechReduction():
         os.makedirs("outputs/reduced_mechanisms/metrics", exist_ok=True)
         os.makedirs("temp", exist_ok=True)
 
-        # Clean temporary files from previous runs
+        # Clean temporary files and folders from previous runs. pymars creates
+        # temp/simulation_cache/<hash>/ during a reduction, so folders must be removed too.
         for item in os.listdir("temp"):
-            os.remove(os.path.join("temp", item))
+            item_path = os.path.join("temp", item)
+            if os.path.isdir(item_path) and not os.path.islink(item_path):
+                shutil.rmtree(item_path)
+            else:
+                os.remove(item_path)
 
     def get_data_IDT(self, input_parameters: InputParameters):
                 # Create inputs dictionary
