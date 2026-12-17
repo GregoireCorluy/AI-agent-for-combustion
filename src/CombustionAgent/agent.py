@@ -130,10 +130,14 @@ class Agent:
             self._show(summary, title="Agent - previous session")
             state.conversation_history.append(ChatMessage(role="assistant", content=summary))
             self._save_state(state)
-        elif not state.conversation_history:
+        else:
+            # New project, or a resumed one where the user never wrote anything (e.g. quit right
+            # after the opening message): always show the opening message, but store it only once.
             self._show(self.opening_message)
-            state.conversation_history.append(ChatMessage(role="assistant", content=self.opening_message))
-            self._save_state(state)
+            history = state.conversation_history
+            if not history or history[-1].content != self.opening_message:
+                history.append(ChatMessage(role="assistant", content=self.opening_message))
+                self._save_state(state)
 
         try:
             while True:
