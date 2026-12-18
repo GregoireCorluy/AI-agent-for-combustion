@@ -4,3 +4,5 @@ old/
 outputs/
 projects/
 temp/
+__pycache__/
+*.pyc
