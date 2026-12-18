@@ -93,8 +93,8 @@ def latest_adapter_for(model: str, outputs_dir: str = "fine-tuning/outputs") -> 
 
 def default_model_specs() -> dict[str, dict[str, Any]]:
     """Role configuration; environment variables allow replacing or extending models."""
-    orchestrator = os.environ.get("COMBUSTION_ORCHESTRATOR_MODEL", "models/Qwen3.5-4B") #reset to Qwen3.8-27B when available, small works well for testing (Qwen3.5-4B)
-    extractor = os.environ.get("COMBUSTION_EXTRACTOR_MODEL", "models/Qwen3.5-2B") #Qwen3-8B
+    orchestrator = os.environ.get("COMBUSTION_ORCHESTRATOR_MODEL", "models/Qwen3.8-27B") #reset to Qwen3.8-27B when available, small works well for testing (Qwen3.5-4B)
+    extractor = os.environ.get("COMBUSTION_EXTRACTOR_MODEL", "models/Qwen3-8B") #Qwen3-8B
     adapter = os.environ.get("COMBUSTION_EXTRACTOR_ADAPTER", "").strip()
     # COMBUSTION_EXTRACTOR_ADAPTER:
     #   "none"/"off"/"false"/"0"  run the extractor on its base weights (generic extraction prompt);
