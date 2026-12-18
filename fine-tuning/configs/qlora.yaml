@@ -2,6 +2,8 @@ model:
   # Relative to fine-tuning/. Replace with a Hub ID or another local snapshot if preferred.
   name_or_path: ../models/Qwen3-8B
   trust_remote_code: false
+  # auto: detect text-only vs multimodal from the checkpoint config (true/false to force).
+  multimodal: auto
 
 data:
   train_file: data/train.jsonl

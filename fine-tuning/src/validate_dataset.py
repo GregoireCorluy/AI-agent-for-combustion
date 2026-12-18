@@ -6,14 +6,29 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from transformers import AutoTokenizer
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer
 
 from config import DEFAULT_CONFIG_PATH, load_config
-from data import prompt_completion, read_jsonl
+from data import prepare_system_prompt, prompt_completion, read_jsonl
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "src"))
+from CombustionAgent.model_loading import resolve_multimodal  # noqa: E402
 from CombustionAgent.parameters import InputParameters  # noqa: E402
+
+
+def processor_prompt(processor, row) -> str:
+    """Render a training prompt the way the agent does for a multimodal model: through the
+    processor, with content as [{"type": "text", ...}] (see ModelManager.generate)."""
+    system = prepare_system_prompt(next(m["content"] for m in row["messages"] if m["role"] == "system"))
+    user = next(m["content"] for m in row["messages"] if m["role"] == "user")
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": system}]},
+        {"role": "user", "content": [{"type": "text", "text": user}]},
+    ]
+    return processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+    )
 
 # This module validates the dataset schema and checks for split isolation.
 
@@ -23,10 +38,35 @@ def main():
     args = parser.parse_args()
     config = load_config(args.config)
     key = config.section("data").get("assistant_output_key", "input_parameters")
+    trust_remote_code = bool(config.section("model").get("trust_remote_code", False))
     tokenizer = AutoTokenizer.from_pretrained(
         config.model_name_or_path(),
-        trust_remote_code=bool(config.section("model").get("trust_remote_code", False)),
+        trust_remote_code=trust_remote_code,
     )
+    # Multimodal checkpoints: training formats prompts with the tokenizer, but the agent renders
+    # them through the processor. Both must give exactly the same text.
+    multimodal = resolve_multimodal(
+        AutoConfig.from_pretrained(config.model_name_or_path(), trust_remote_code=trust_remote_code),
+        config.section("model").get("multimodal", "auto"),
+    )
+    processor = None
+    if multimodal:
+        try:
+            processor = AutoProcessor.from_pretrained(
+                config.model_name_or_path(), trust_remote_code=trust_remote_code
+            )
+        except ImportError as exc:
+            # The agent loads this processor too, so the agent environment needs the package.
+            raise ImportError(
+                f"The processor of this multimodal model needs a missing package (often torchvision, "
+                f"for its video preprocessor, even for text-only use). Install it here and in the "
+                f"agent environment.\n{exc}"
+            ) from exc
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: multimodal model but no processor could be loaded ({exc}); "
+                  "skipping the tokenizer/processor prompt check")
+    print(f"Model type: {'multimodal' if multimodal else 'text-only'}")
+    template_mismatches = []
     split_paths = {
         "train": config.train_file,
         "validation": config.validation_file,
@@ -85,6 +125,15 @@ def main():
                     f"user prompt from {example_id!r} in {split} is identical after "
                     f"whitespace normalization to a prompt in {prior}"
                 )
+            if processor is not None:
+                rendered = processor_prompt(processor, row)
+                if rendered != example["prompt"]:
+                    metadata = row.get("metadata", {})
+                    template_mismatches.append(
+                        f"{split}:{metadata.get('example_id', index)}\n"
+                        f"    tokenizer: ...{example['prompt'][-120:]!r}\n"
+                        f"    processor: ...{rendered[-120:]!r}"
+                    )
             prompt_ids = tokenizer(
                 example["prompt"], add_special_tokens=False
             )["input_ids"]
@@ -124,6 +173,7 @@ def main():
                 print(f"Decoded completion ending: {decoded_completion[-80:]!r}")
                 preview_printed = True
     lengths.sort()
+    completion_lengths.sort()  # pct() expects sorted values
 
     def pct(values, q):
         """ Return the q-th quantile of the token lengths."""
@@ -146,6 +196,15 @@ def main():
         family_counts = Counter(r.get("metadata", {}).get("application_family", "unknown") for r in rows)
         print(f"{split} by application_family: {dict(family_counts)}")
     errors = []
+    if processor is not None:
+        print(f"Tokenizer/processor prompt check: {len(template_mismatches)} mismatches")
+    if template_mismatches:
+        shown = "\n".join(f"  - {item}" for item in template_mismatches[:5])
+        errors.append(
+            f"{len(template_mismatches)} prompts render differently through the tokenizer (training) "
+            f"and the processor (agent inference); the adapter would see another format at "
+            f"inference:\n{shown}"
+        )
     if too_long:
         shown = "\n".join(f"  - {item}" for item in too_long[:20])
         remainder = len(too_long) - 20

@@ -30,6 +30,7 @@ import gradio as gr
 from CombustionAgent.agent import Agent
 from CombustionAgent.console import logger, setup_logging
 from CombustionAgent.output import Output, set_sink, terminal_sink
+from CombustionAgent.state_summary import side_panel_markdown
 
 _DONE = object()
 
@@ -88,25 +89,34 @@ class WebApp:
         while (item := outputs.get()) is not _DONE:
             yield item
 
+    def panel(self, project_id: str | None) -> str:
+        """Side panel: the current parameters of this project (read-only; changes go through the chat)."""
+        state = self.agent.state
+        if not project_id or state is None or state.project_id != project_id:
+            return side_panel_markdown(None)
+        return side_panel_markdown(state)
+
     # ------------------------------------------------------------------ event handlers
 
     def open_project(self, project_id: str | None):
         if not project_id:
-            yield [], None
+            yield [], None, self.panel(None)
             return
         history: list[dict] = []
         for output in self.stream(self.agent.open_project, project_id, False):
             history.append(to_chat_message(output))
-            yield history, project_id
+            yield history, project_id, self.panel(project_id)
+        yield history, project_id, self.panel(project_id)
 
     def create_project(self, name: str):
         project_id = self.projects.create_new_project((name or "").strip() or "Untitled")
         history: list[dict] = []
         dropdown = gr.update(choices=self.project_choices(), value=project_id)
-        yield history, project_id, dropdown, ""
+        yield history, project_id, dropdown, "", self.panel(None)
         for output in self.stream(self.agent.open_project, project_id, True):
             history.append(to_chat_message(output))
-            yield history, project_id, gr.update(), ""
+            yield history, project_id, gr.update(), "", self.panel(project_id)
+        yield history, project_id, gr.update(), "", self.panel(project_id)
 
     def _turn(self, project_id: str, text: str) -> None:
         state = self.agent.state
@@ -119,22 +129,26 @@ class WebApp:
         text = (text or "").strip()
         history = list(history or [])
         if not text:
-            yield history, ""
+            yield history, "", self.panel(project_id)
             return
         if not project_id:
             history.append({"role": "assistant", "content": "Select or create a project first."})
-            yield history, text
+            yield history, text, self.panel(None)
             return
         history.append({"role": "user", "content": text})
-        yield history, ""
+        yield history, "", self.panel(project_id)
+        # The panel is refreshed with every output, so tool results show up as they happen.
         for output in self.stream(self._turn, project_id, text):
             history.append(to_chat_message(output))
-            yield history, ""
+            yield history, "", self.panel(project_id)
+        yield history, "", self.panel(project_id)
 
     # ------------------------------------------------------------------ layout
 
     def build(self, theme) -> gr.Blocks:
-        with gr.Blocks(**_supported(gr.Blocks.__init__, {"title": "CombustionAgent", "theme": theme})) as demo:
+        # fill_width: use the whole browser width instead of Gradio's centred fixed-width column.
+        blocks_kwargs = {"title": "CombustionAgent", "theme": theme, "fill_width": True}
+        with gr.Blocks(**_supported(gr.Blocks.__init__, blocks_kwargs)) as demo:
             current_project = gr.State(None)
             gr.Markdown("## CombustionAgent")
             with gr.Row():
@@ -144,20 +158,24 @@ class WebApp:
                     new_name = gr.Textbox(label="New project name", placeholder="e.g. NH3 gas turbine")
                     create = gr.Button("Create project", variant="secondary")
                 with gr.Column(scale=4):
-                    chat_kwargs = {"label": "Conversation", "height": 650, "type": "messages"}
+                    # Height follows the browser window (minus the title and the input row).
+                    chat_kwargs = {"label": "Conversation", "height": "calc(100vh - 230px)",
+                                   "min_height": 400, "type": "messages"}
                     chatbot = gr.Chatbot(**_supported(gr.Chatbot.__init__, chat_kwargs))
                     with gr.Row():
                         message = gr.Textbox(placeholder="Describe your case, answer a question, or ask about "
                                                          "a mechanism...", show_label=False, scale=8)
                         send = gr.Button("Send", variant="primary", scale=1)
+                with gr.Column(scale=2, min_width=300):
+                    parameters = gr.Markdown(side_panel_markdown(None))
 
             # .input fires only on user selection, not when create_project sets the value.
-            project.input(self.open_project, inputs=project, outputs=[chatbot, current_project])
+            project.input(self.open_project, inputs=project, outputs=[chatbot, current_project, parameters])
             refresh.click(lambda: gr.update(choices=self.project_choices()), outputs=project)
             create.click(self.create_project, inputs=new_name,
-                         outputs=[chatbot, current_project, project, new_name])
+                         outputs=[chatbot, current_project, project, new_name, parameters])
             for trigger in (message.submit, send.click):
-                trigger(self.send, inputs=[message, chatbot, current_project], outputs=[chatbot, message])
+                trigger(self.send, inputs=[message, chatbot, current_project], outputs=[chatbot, message, parameters])
         return demo
 
 

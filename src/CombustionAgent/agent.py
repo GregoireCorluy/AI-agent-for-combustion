@@ -9,10 +9,12 @@ from typing import Any
 import questionary
 
 from .console import logger
+from .model_loading import adapter_base_model, same_model
 from .model_manager import ModelManager
 from .output import show_message, show_status
 from .project_manager import ProjectManager
 from .state import AgentState, ChatMessage, ToolEvent
+from .state_summary import parameter_rows, results_lines, status_text
 from .tools import (
     CombustionTools,
     ToolArgumentError,
@@ -48,6 +50,10 @@ Their full species and reaction lists are already shown to the user: in your fin
 the counts and key findings, and do not repeat the full lists.
 If a tool returns an error with retryable=true, correct the call and retry once; if it fails
 again, ask the user for clarification or provide a final response instead of repeating it.
+this_turn_actions lists the tools already called for the latest user message; never repeat a
+completed action. After Run_DRGEP completes in this turn, give the final response with the results.
+results_match_current_parameters tells whether reduction_results belong to the current parameters;
+if it is false, the results are from earlier parameters.
 
 Return exactly one JSON object in one of these forms:
 {"action":"tool_call","tool":"registered_tool_name","arguments":{...}}
@@ -64,25 +70,50 @@ def default_database_path() -> str:
     return os.environ.get("COMBUSTION_DATABASE_PATH", DEFAULT_DATABASE_PATH)
 
 
+def latest_adapter_for(model: str, outputs_dir: str = "fine-tuning/outputs") -> str | None:
+    """Adapter of the most recent completed fine-tuning run whose base model is `model`.
+
+    Looks at every fine-tuning output folder (one per base model, e.g. qwen3-8b-qlora,
+    qwen3.5-2b-qlora): <folder>/latest_run.json names the run, and the adapter's own
+    adapter_config.json says which model it was trained on.
+    """
+    best: tuple[float, Path] | None = None
+    for latest in Path(outputs_dir).glob("*/latest_run.json"):
+        try:
+            run_name = json.loads(latest.read_text(encoding="utf-8"))["run_name"]
+        except (OSError, KeyError, json.JSONDecodeError):
+            continue
+        candidate = latest.parent / "runs" / run_name / "adapter"
+        if candidate.is_dir() and same_model(adapter_base_model(candidate), model):
+            mtime = candidate.stat().st_mtime
+            if best is None or mtime > best[0]:
+                best = (mtime, candidate)
+    return str(best[1]) if best else None
+
+
 def default_model_specs() -> dict[str, dict[str, Any]]:
     """Role configuration; environment variables allow replacing or extending models."""
-    orchestrator = os.environ.get("COMBUSTION_ORCHESTRATOR_MODEL", "models/Qwen3.8-27B") #reset to Qwen3.8-27B when available, small works well for testing (Qwen3.5-4B)
-    extractor = os.environ.get("COMBUSTION_EXTRACTOR_MODEL", "models/Qwen3-8B")
-    adapter = os.environ.get("COMBUSTION_EXTRACTOR_ADAPTER")
-    if not adapter:
-        latest = Path("fine-tuning/outputs/qwen3-8b-qlora/latest_run.json")
-        if latest.is_file():
-            try:
-                run_name = json.loads(latest.read_text(encoding="utf-8"))["run_name"]
-                candidate = Path("fine-tuning/outputs/qwen3-8b-qlora/runs") / run_name / "adapter"
-                if candidate.is_dir():
-                    adapter = str(candidate)
-            except (OSError, KeyError, json.JSONDecodeError):
-                logger.warning("Could not resolve the latest parameter-extractor adapter")
-    if not adapter:
+    orchestrator = os.environ.get("COMBUSTION_ORCHESTRATOR_MODEL", "models/Qwen3.5-4B") #reset to Qwen3.8-27B when available, small works well for testing (Qwen3.5-4B)
+    extractor = os.environ.get("COMBUSTION_EXTRACTOR_MODEL", "models/Qwen3.5-2B") #Qwen3-8B
+    adapter = os.environ.get("COMBUSTION_EXTRACTOR_ADAPTER", "").strip()
+    # COMBUSTION_EXTRACTOR_ADAPTER:
+    #   "none"/"off"/"false"/"0"  run the extractor on its base weights (generic extraction prompt);
+    #   "auto" or empty           latest fine-tuning run trained on the extractor model, if any;
+    #   a directory               that adapter (ModelManager refuses it if trained on another model).
+    adapter_disabled = adapter.lower() in {"none", "off", "false", "0"}
+    if adapter_disabled:
+        adapter = None
+        logger.info("Parameter extractor: adapter disabled by COMBUSTION_EXTRACTOR_ADAPTER; "
+                    "using the base model with the generic extraction prompt.")
+    elif not adapter or adapter.lower() == "auto":
+        adapter = latest_adapter_for(extractor)
+        if adapter:
+            logger.info("Parameter extractor: using adapter %s (latest run trained on %s)", adapter, extractor)
+    if not adapter and not adapter_disabled:
         logger.warning(
             "No QLoRA adapter was found for the parameter extractor; the configured base model "
-            "will be used. Set COMBUSTION_EXTRACTOR_ADAPTER to a trained adapter directory."
+            "will be used. Set COMBUSTION_EXTRACTOR_ADAPTER to a trained adapter directory, "
+            "or to 'none' to silence this warning."
         )
     extractor_system_prompt = None
     if adapter:
@@ -176,6 +207,7 @@ class Agent:
             raise RuntimeError("No project is open: call open_project first.")
         state.user_message = text.strip()
         state.pending_question = None  # any open question is answered by this message
+        state.turn_start = len(state.tool_history)  # this_turn_actions starts empty
         state.conversation_history.append(ChatMessage(role="user", content=state.user_message))
         self._save_state(state)
         self._run_turn(state)
@@ -394,49 +426,14 @@ class Agent:
 
     def _resume_summary(self, state: AgentState) -> str:
         """Markdown summary of a resumed project, built only from the saved state."""
-        params = state.input_parameters
-
-        def number(value: Any) -> str:
-            return f"{value:g}" if isinstance(value, (int, float)) else str(value)
-
-        def value_range(start: Any, end: Any, unit: str | None) -> str | None:
-            if start is None and end is None:
-                return None
-            if start is None or end is None or start == end:
-                text = number(start if start is not None else end)
-            else:
-                text = f"{number(start)} to {number(end)}"
-            return f"{text} {unit}" if unit else text
-
         name = self.project_manager.get_project_name()
         lines = [f"**Welcome back{' to project *' + name + '*' if name else ''}.** "
                  "Here is where we left off."]
 
-        rows = [
-            ("Mechanism", params.mechanism),
-            ("Fuel", ", ".join(f"{c.species} ({number(c.fraction)})" if c.fraction is not None else str(c.species)
-                               for c in params.fuel) if params.fuel else None),
-            ("Application / regime", ", ".join(params.application_regime) if params.application_regime else None),
-            ("Pressure", value_range(params.pressure_start, params.pressure_end, params.pressure_unit)),
-            ("Autoignition temperature", value_range(params.temperature_autoignition_start,
-                                                     params.temperature_autoignition_end, params.temperature_unit)),
-            ("Flamelet temperature", value_range(params.temperature_flamelet_start,
-                                                 params.temperature_flamelet_end, params.temperature_unit)),
-            ("Equivalence ratio", value_range(params.equivalence_ratio_start, params.equivalence_ratio_end, None)),
-            ("Target species", ", ".join(params.target_species) if params.target_species else None),
-            ("Retained species", ", ".join(params.retained_species) if params.retained_species else None),
-        ]
-        known = [f"- **{label}:** {value}" for label, value in rows if value]
+        known = [f"- **{label}:** {value}" for label, value, _ in parameter_rows(state) if value]
         lines.append("\n**Input parameters**\n" + ("\n".join(known) if known else "- none set yet"))
 
-        status = {
-            "collecting_inputs": "collecting inputs",
-            "ready": "ready to run DRGEP",
-            "running": "a DRGEP run was interrupted",
-            "completed": "DRGEP completed",
-            "error": "the last step ended with an error",
-        }.get(state.status, state.status)
-        status_lines = [f"**Status:** {status}"]
+        status_lines = [f"**Status:** {status_text(state)}"]
         if state.missing_required_fields:
             status_lines.append("Still missing: " + ", ".join(f"`{f}`" for f in state.missing_required_fields))
         if state.validation_errors:
@@ -444,21 +441,7 @@ class Agent:
         lines.append("\n" + "\n\n".join(status_lines))
 
         if state.reduction_results:
-            result_lines = ["**DRGEP results**"]
-            for result in state.reduction_results:
-                mechanism = result.get("mechanism", "?")
-                if "metrics_error" in result:
-                    result_lines.append(f"- `{mechanism}`: metrics unavailable ({result['metrics_error']})")
-                    continue
-                metrics = [(label, result.get(key)) for label, key in (
-                    ("max IDT error", "maximum_idt_error_percent"),
-                    ("species", "remaining_species_percent"),
-                    ("reactions", "remaining_reactions_percent"))]
-                details = ", ".join(f"{label} {value:.1f}%" for label, value in metrics
-                                    if isinstance(value, (int, float)))
-                marker = " **(recommended)**" if mechanism == state.recommended_mechanism else ""
-                result_lines.append(f"- `{mechanism}`: {details or 'no metrics'}{marker}")
-            lines.append("\n" + "\n".join(result_lines))
+            lines.append("\n" + "\n".join(["**DRGEP results**"] + results_lines(state)))
 
         if state.pending_question:
             lines.append(f"\n**Unanswered question from last time:** {state.pending_question}")

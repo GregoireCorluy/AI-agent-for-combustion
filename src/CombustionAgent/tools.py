@@ -443,10 +443,18 @@ class CombustionTools:
         validation = self._validate_and_update(state.input_parameters, state)
         if validation["missing_required_fields"] or validation["validation_errors"]:
             return {"error": "DRGEP cannot run until required parameters are present and valid.", **validation}
+        if state.results_match_parameters():
+            # Guard: an identical rerun gives identical results and can take hours.
+            state.status = "completed"
+            return {"already_computed": True,
+                    "note": ("DRGEP already ran with exactly these input parameters; its results are in "
+                             "reduction_results. Do not call Run_DRGEP again: give the final response. "
+                             "To rerun, the input parameters must change.")}
         state.status = "running"
         mechanism_names = AgentToolMechReduction().run_drgep(state.input_parameters)
         results = [self._load_metrics(name) for name in mechanism_names]
         state.reduction_results = results
+        state.reduction_parameters = state.input_parameters.model_dump(mode="json")
         if results and all("metrics_error" not in result for result in results):
             # With no user criteria, favor the lowest IDT error, then smaller mechanisms.
             ranked = sorted(results, key=lambda m: (

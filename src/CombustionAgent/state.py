@@ -33,6 +33,10 @@ class AgentState(BaseModel):
     validation_errors: list[str] = Field(default_factory=list)
     missing_required_fields: list[str] = Field(default_factory=list)
     reduction_results: list[dict[str, Any]] = Field(default_factory=list)
+    # Input parameters the current reduction_results were computed with (None: unknown/none).
+    reduction_parameters: dict[str, Any] | None = None
+    # Index in tool_history where the current user turn starts (tools called since the last message).
+    turn_start: int = 0
     recommended_mechanism: str | None = None
     status: Literal["collecting_inputs", "ready", "running", "completed", "error"] = "collecting_inputs"
     pending_question: str | None = None
@@ -51,7 +55,10 @@ class AgentState(BaseModel):
                 summary["kept_existing_values"] = result["kept_existing_values"]
                 summary["note"] = result.get("note")
         elif event.tool == "Run_DRGEP":
-            summary["outcome"] = "completed; see reduction_results above"
+            if result.get("already_computed"):
+                summary["outcome"] = "not rerun: results for these exact parameters already exist"
+            else:
+                summary["outcome"] = "completed; see reduction_results above"
         elif event.tool == "Ask_question_to_user":
             summary["question"] = result.get("question")
         elif event.tool in MECHANISM_TOOLS:
@@ -60,8 +67,13 @@ class AgentState(BaseModel):
             summary["note"] = result.get("note")
         return summary
 
+    def results_match_parameters(self) -> bool:
+        """True if reduction_results were computed with exactly the current input parameters."""
+        return bool(self.reduction_results) and self.reduction_parameters == self.input_parameters.model_dump(mode="json")
+
     def orchestrator_view(self) -> dict[str, Any]:
         """Return a compact, JSON-safe view for the orchestrator prompt."""
+        turn_start = min(self.turn_start, len(self.tool_history))
         return {
             "status": self.status,
             "latest_user_message": self.user_message,
@@ -70,9 +82,13 @@ class AgentState(BaseModel):
             "validation_messages": self.validation_messages[-12:],
             "validation_errors": self.validation_errors[-12:],
             "reduction_results": self.reduction_results,
+            "results_match_current_parameters": self.results_match_parameters(),
             "recommended_mechanism": self.recommended_mechanism,
             "recent_conversation": [m.model_dump() for m in self.conversation_history[-8:]],
-            "recent_tool_results": [self._compact_event(e) for e in self.tool_history[-5:]],
+            # Tools called before the latest user message (context only).
+            "earlier_tool_results": [self._compact_event(e) for e in self.tool_history[:turn_start][-3:]],
+            # Tools already called for the latest user message, in order: do not repeat what is done.
+            "this_turn_actions": [self._compact_event(e) for e in self.tool_history[turn_start:]],
         }
 
     def recompute_status(self) -> None:

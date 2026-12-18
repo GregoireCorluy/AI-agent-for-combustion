@@ -65,7 +65,7 @@ def main():
         model_cfg["name_or_path"], bool(model_cfg.get("trust_remote_code", False))
     )
     train_data, validation_data = load_train_validation(config, tokenizer)
-    model = load_train_model(
+    model, multimodal = load_train_model(
         model_cfg, config.section("quantization"), config.section("lora")
     )
     checkpoint_dir = run_dir / "checkpoints"
@@ -164,6 +164,8 @@ def main():
             "started_at": started_at.isoformat(),
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "base_model": model_cfg["name_or_path"],
+            # The agent must load the base model the same way (CombustionAgent.model_loading).
+            "multimodal": multimodal,
             "adapter_dir": str(adapter_dir),
             "system_prompt_file": str(adapter_dir / "system_prompt.txt"),
         }

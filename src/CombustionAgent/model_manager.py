@@ -8,23 +8,11 @@ from typing import Any
 
 import torch
 from peft import PeftModel
-from transformers import AutoConfig, AutoModelForCausalLM, AutoProcessor, AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, BitsAndBytesConfig
 
 from .console import logger
-
-# Config attributes that only exist on checkpoints with non-text encoders.
-_MULTIMODAL_CONFIG_KEYS = ("vision_config", "audio_config", "visual")
-
-
-def _is_multimodal(config: Any) -> bool:
-    """Detect a multimodal checkpoint from its config rather than its name."""
-    if any(getattr(config, key, None) is not None for key in _MULTIMODAL_CONFIG_KEYS):
-        return True
-    try:
-        from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
-    except ImportError:
-        return False
-    return getattr(config, "model_type", None) in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
+# Shared with fine-tuning/src/model.py: same class choice, so adapter layer names match.
+from .model_loading import adapter_base_model, load_pretrained_model, same_model
 
 
 @dataclass
@@ -63,9 +51,18 @@ class ModelManager:
         model_id = spec["model"]
         trust_remote_code = bool(spec.get("trust_remote_code", False))
         config = AutoConfig.from_pretrained(model_id, trust_remote_code=trust_remote_code)
-        # spec["multimodal"] may force True/False; None (or absent) means detect from the config.
-        forced = spec.get("multimodal")
-        multimodal = bool(forced) if forced is not None else _is_multimodal(config)
+
+        adapter = spec.get("adapter")
+        if adapter:
+            # An adapter only fits the model it was trained on: refuse a mismatch at startup
+            # instead of loading it onto other weights.
+            trained_on = adapter_base_model(adapter)
+            if trained_on and not same_model(trained_on, model_id):
+                raise ValueError(
+                    f"Role {name!r}: adapter {adapter} was trained on {trained_on}, not on {model_id}. "
+                    "Use an adapter trained for this model, or disable it "
+                    "(COMBUSTION_EXTRACTOR_ADAPTER=none for the extractor)."
+                )
 
         quantization = spec.get("quantization", "4bit")
         kwargs: dict[str, Any] = {"device_map": spec.get("device_map", "auto"),
@@ -82,20 +79,10 @@ class ModelManager:
         elif quantization != "none":
             raise ValueError(f"Unsupported quantization {quantization!r} for model {name!r}")
 
-        model = None
-        if multimodal:
-            try:
-                from transformers import AutoModelForMultimodalLM
-                model = AutoModelForMultimodalLM.from_pretrained(model_id, **kwargs)
-            except (ImportError, ValueError) as exc:
-                # ValueError: this architecture is not registered as multimodal.
-                if forced:
-                    raise
-                logger.warning("Role %r: multimodal loading of %s failed (%s); "
-                               "falling back to the text-only loader.", name, model_id, exc)
-                multimodal = False
-        if model is None:
-            model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
+        # spec["multimodal"] may force True/False; None (or absent) means detect from the config.
+        model, multimodal = load_pretrained_model(
+            model_id, multimodal_setting=spec.get("multimodal"), **kwargs
+        )
 
         processor = (
             AutoProcessor.from_pretrained(model_id, trust_remote_code=trust_remote_code)
@@ -106,7 +93,6 @@ class ModelManager:
         logger.info("Role %r: loaded %s as %s (model_type=%s)", name, model_id,
                     "multimodal" if multimodal else "text-only", getattr(config, "model_type", "?"))
 
-        adapter = spec.get("adapter")
         if adapter:
             logger.info(f"Role {name}: loading PEFT adapter {adapter} for model {model_id}")
             model = PeftModel.from_pretrained(model, adapter) # combination of base model and adapter
