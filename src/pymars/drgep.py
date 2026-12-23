@@ -598,10 +598,17 @@ def _finalize_reduction(best, model_file, error_limit, importance_coeffs, specie
     ################
     # Save metrics #
     ################
+    # Percentages are real percentages (0-100); counts are absolute, with the detailed model's counts.
+    n_species = reduced_model.model.n_species
+    n_reactions = reduced_model.model.n_reactions
     metrics_pickle = {
                     "maximum_idt_error_percent": reduced_model.error_idt,
-                    "remaining_species_percent":reduced_model.model.n_species/nbr_species_start,
-                    "remaining_reactions_percent": reduced_model.model.n_reactions/nbr_reactions_start,
+                    "remaining_species_percent": 100.0 * n_species / nbr_species_start,
+                    "remaining_reactions_percent": 100.0 * n_reactions / nbr_reactions_start,
+                    "n_species": n_species,
+                    "n_reactions": n_reactions,
+                    "detailed_n_species": nbr_species_start,
+                    "detailed_n_reactions": nbr_reactions_start,
                 }
 
     today = date.today().strftime("%Y-%m-%d")

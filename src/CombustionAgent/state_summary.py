@@ -70,11 +70,21 @@ def results_lines(state: AgentState) -> list[str]:
         if "metrics_error" in result:
             lines.append(f"- `{mechanism}`: metrics unavailable ({result['metrics_error']})")
             continue
-        metrics = [(label, result.get(key)) for label, key in (
-            ("max IDT error", "maximum_idt_error_percent"),
-            ("species", "remaining_species_percent"),
-            ("reactions", "remaining_reactions_percent"))]
-        details = ", ".join(f"{label} {value:.1f}%" for label, value in metrics if isinstance(value, (int, float)))
+        details = []
+        error = result.get("maximum_idt_error_percent")
+        if isinstance(error, (int, float)):
+            details.append(f"max IDT error {error:.1f}%")
+        for label, kind in (("species", "species"), ("reactions", "reactions")):
+            count, total = result.get(f"n_{kind}"), result.get(f"detailed_n_{kind}")
+            percent = result.get(f"remaining_{kind}_percent")
+            if isinstance(count, int) and isinstance(total, int):
+                text = f"{count}/{total} {label}"
+                if isinstance(percent, (int, float)):
+                    text += f" ({percent:.1f}%)"
+                details.append(text)
+            elif isinstance(percent, (int, float)):
+                details.append(f"{label} {percent:.1f}%")
+        details = ", ".join(details)
         marker = " **(recommended)**" if mechanism == state.recommended_mechanism else ""
         lines.append(f"- `{mechanism}`: {details or 'no metrics'}{marker}")
     return lines
