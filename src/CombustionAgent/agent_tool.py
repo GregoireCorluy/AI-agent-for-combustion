@@ -9,6 +9,7 @@ import itertools
 import logging
 import os
 import pickle
+import re
 import shutil
 from datetime import date
 import pymars.pymars as pymars
@@ -86,9 +87,11 @@ class AgentToolMechReduction():
         retained = input_parameters.retained_species
         # add fuel, N2, Ar and He as default retained species (check if in mechanism)
 
-        #Here for the moment can only handle one mixture
-        # sweep every 25% if two fuels defined
-        fuel = create_fuel_sweep(input_parameters.fuel) #[{component.species: component.fraction for component in input_parameters.fuel}] #Need to modify later to explore different fuel compositions
+        # sweep every 25% if two fuels defined; from three fuels, sweeps within fuel families
+        compositions = None
+        if len(input_parameters.fuel) >= 3:
+            compositions = fuel_compositions(model, [c.species for c in input_parameters.fuel])
+        fuel = create_fuel_sweep(input_parameters.fuel, compositions) #[{component.species: component.fraction for component in input_parameters.fuel}] #Need to modify later to explore different fuel compositions
         # steps of 200K
         temperature_IDT = create_range(
             temperature_autoignition_start,
@@ -192,7 +195,58 @@ class AgentToolMechReduction():
 
         return list_mechanisms
 
-def create_fuel_sweep(fuel: list[FuelComponent]) -> list[dict[str, float]]:
+FUEL_FAMILIES = ("carbon-free", "hydrocarbon", "oxygenated")
+
+
+def fuel_compositions(model_file: str, species: list[str]) -> dict[str, dict[str, float]]:
+    """Elemental composition of each fuel species, from the mechanism (e.g. CH4 -> {C: 1, H: 4})."""
+    gas = ct.Solution(model_file)
+    return {name: dict(gas.species(name).composition) for name in species if name in gas.species_names}
+
+
+def fuel_family(species: str, compositions: dict[str, dict[str, float]] | None = None) -> str:
+    """carbon-free (no C, e.g. H2, NH3), oxygenated (C and O, e.g. CH3OH) or hydrocarbon (other C fuels)."""
+    composition = (compositions or {}).get(species)
+    if composition is None:
+        # Not in the mechanism (validation normally prevents it): read the elements from the formula.
+        composition = {element: 1.0 for element in re.findall(r"[A-Z][a-z]?", species)}
+    elements = {element for element, count in composition.items() if count > 0}
+    if "C" not in elements:
+        return "carbon-free"
+    return "oxygenated" if "O" in elements else "hydrocarbon"
+
+
+def group_sweep(species: list[str]) -> list[dict[str, float]]:
+    """Blends of one fuel family: 1 fuel pure; 2 fuels in 25% steps; n >= 3 fuels each pure plus
+    the equal blend (1/n each)."""
+    if len(species) == 1:
+        return [{species[0]: 1.0}]
+    if len(species) == 2:
+        first, second = species
+        sweep = [(1.00, 0.00), (0.75, 0.25), (0.50, 0.50), (0.25, 0.75), (0.00, 1.00)]
+        return [{name: fraction for name, fraction in ((first, f1), (second, f2)) if fraction != 0}
+                for f1, f2 in sweep]
+    return [{name: 1.0} for name in species] + [{name: 1.0 / len(species) for name in species}]
+
+
+def create_fuel_sweep(fuel: list[FuelComponent],
+                      compositions: dict[str, dict[str, float]] | None = None) -> list[dict[str, float]]:
+    """Fuel compositions of the autoignition grid (all go into the same reduction).
+
+    1 fuel: that fuel. 2 fuels: blends swept in 25% steps (plus the user's blend).
+    3 or more fuels: grouped by family (carbon-free, hydrocarbon, oxygenated); each group is swept
+    on its own with group_sweep, and fuels of different groups are never blended.
+    """
+    if len(fuel) >= 3:
+        groups: dict[str, list[str]] = {}
+        for component in fuel:
+            if component.fraction == 0:
+                continue
+            members = groups.setdefault(fuel_family(component.species, compositions), [])
+            if component.species not in members:
+                members.append(component.species)
+        return [blend for family in FUEL_FAMILIES if family in groups for blend in group_sweep(groups[family])]
+
     if len(fuel) != 2:
         return [
             {
