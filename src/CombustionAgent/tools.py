@@ -375,6 +375,16 @@ class CombustionTools:
         return errors
 
     def retrieve_input_parameters(self, arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:
+        # Guard: the extractor sees only the latest user message and never overwrites values, so a
+        # second call for the same message cannot change anything (it would only loop).
+        already_ran = any(event.tool == "retrieve_input_parameters" and "error" not in event.result
+                          for event in state.tool_history[state.turn_start:])
+        if already_ran:
+            raise ToolArgumentError(
+                "retrieve_input_parameters already ran for the latest user message; calling it again "
+                "cannot change the parameters. To fix validation errors or missing fields, call "
+                "modify_input_parameters if the user already gave the information, otherwise ask the "
+                "user with Ask_question_to_user.")
         spec = self.models.specs.get("parameter_extractor", {})
         prompt_path = spec.get("system_prompt_path")
         if prompt_path and Path(prompt_path).is_file():
