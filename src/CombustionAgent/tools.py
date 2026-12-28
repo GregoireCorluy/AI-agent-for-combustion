@@ -228,6 +228,18 @@ class CombustionTools:
             handler=self.ask_question_to_user,
         ))
 
+        registry.register(RegisteredTool(
+            name="recommend_mechanism",
+            description=("Record which reduced mechanism from reduction_results you recommend for the "
+                         "user's application, with a short reason. Call it before the final response "
+                         "that presents the recommendation; the user can later refer to it as 'recommended'."),
+            parameters={"type": "object", "properties": {
+                "mechanism": {"type": "string", "description": "Name exactly as in reduction_results."},
+                "reason": {"type": "string", "description": "Why it fits the user's application best."}},
+                "required": ["mechanism", "reason"], "additionalProperties": False},
+            handler=self.recommend_mechanism,
+        ))
+
         mechanism_name = {"type": "string", "description": (
             "A detailed mechanism name (e.g. 'gri30'), a reduced mechanism name as listed in "
             "reduction_results (e.g. '2026-12-17-ID001-gri30-error10'), or 'recommended'.")}
@@ -455,17 +467,22 @@ class CombustionTools:
         results = [self._load_metrics(name) for name in mechanism_names]
         state.reduction_results = results
         state.reduction_parameters = state.input_parameters.model_dump(mode="json")
-        if results and all("metrics_error" not in result for result in results):
-            # With no user criteria, favor the lowest IDT error, then smaller mechanisms.
-            ranked = sorted(results, key=lambda m: (
-                m.get("maximum_idt_error_percent", float("inf")),
-                m.get("remaining_species_percent", float("inf")),
-                m.get("remaining_reactions_percent", float("inf"))))
-            state.recommended_mechanism = ranked[0]["mechanism"]
+        # No automatic ranking: the orchestrator recommends one for the user's application.
+        state.recommended_mechanism = None
         state.status = "completed"
         return {"error_levels_percent": [5, 10, 20], "mechanisms": results,
-                "recommended_mechanism": state.recommended_mechanism,
-                "recommendation_rule": "lowest measured IDT error, then species and reaction percentages"}
+                "note": "No mechanism is recommended yet; choose one with recommend_mechanism."}
+
+    @staticmethod
+    def recommend_mechanism(arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:
+        names = [result.get("mechanism") for result in state.reduction_results if result.get("mechanism")]
+        mechanism = arguments["mechanism"].strip()
+        if not names:
+            raise ToolArgumentError("No reduced mechanisms yet: run DRGEP first.")
+        if mechanism not in names:
+            raise ToolArgumentError(f"Unknown reduced mechanism {mechanism!r}; choose one of {names}.")
+        state.recommended_mechanism = mechanism
+        return {"recommended_mechanism": mechanism, "reason": arguments["reason"].strip()}
 
     @staticmethod
     def ask_question_to_user(arguments: dict[str, Any], state: AgentState) -> dict[str, Any]:

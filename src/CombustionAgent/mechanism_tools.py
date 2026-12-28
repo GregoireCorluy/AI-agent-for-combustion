@@ -66,7 +66,7 @@ class MechanismInspector:
         raw = name.strip()
         if raw.lower() == "recommended":
             if not recommended:
-                raise MechanismNotFoundError("No recommended mechanism yet: run DRGEP first.")
+                raise MechanismNotFoundError("No mechanism has been recommended yet: name the reduced mechanism explicitly.")
             raw = recommended
         stem = Path(raw).name.removesuffix(".yaml")
 

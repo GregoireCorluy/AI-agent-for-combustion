@@ -61,6 +61,8 @@ class AgentState(BaseModel):
                 summary["outcome"] = "completed; see reduction_results above"
         elif event.tool == "Ask_question_to_user":
             summary["question"] = result.get("question")
+        elif event.tool == "recommend_mechanism":
+            summary["result"] = result
         elif event.tool in MECHANISM_TOOLS:
             # These results are already compact (counts, short lists); long lists went to the console.
             summary["result"] = {key: value for key, value in result.items() if key != "note"}
