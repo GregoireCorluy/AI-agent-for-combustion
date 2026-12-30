@@ -98,8 +98,9 @@ class AgentToolMechReduction():
             temperature_autoignition_end,
             200,
         )
-        #steps of 5 or 10 bar, is smaller just take two extrimities
-        pressure = create_range(pressure_start, pressure_end, 10)
+        # three pressures: start, middle and end (a single value if start == end)
+        pressure = np.array([pressure_start]) if pressure_start == pressure_end else \
+            np.linspace(pressure_start, pressure_end, 3)
         # steps of 0.5 and take extrimities if less than that
         equivalence_ratio = create_range(equivalence_ratio_start, equivalence_ratio_end, 0.5)
 
