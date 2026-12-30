@@ -59,6 +59,8 @@ class AgentState(BaseModel):
                 summary["outcome"] = "not rerun: results for these exact parameters already exist"
             else:
                 summary["outcome"] = "completed; see reduction_results above"
+            if result.get("note"):
+                summary["note"] = result["note"]
         elif event.tool == "Ask_question_to_user":
             summary["question"] = result.get("question")
         elif event.tool == "recommend_mechanism":
